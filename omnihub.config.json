@@ -1,10 +1,11 @@
 {
   "resolutions": {
-    "144p": false,
-    "240p": false,
+    "144p": true,
+    "240p": true,
     "360p": true,
     "480p": true,
     "720p": true,
-    "1080p": true
+    "1080p": true,
+    "1440p": false
   }
 }

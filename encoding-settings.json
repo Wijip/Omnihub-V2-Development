@@ -1,14 +1,16 @@
 {
   "maxUploadSizeGB": 5,
+  "engine": "gpu",
+  "storageQuotaGB": 50,
   "144p": {
-    "active": false,
+    "active": true,
     "width": 256,
     "height": 144,
     "videoBitrate": "300k",
     "audioBitrate": "64k"
   },
   "240p": {
-    "active": false,
+    "active": true,
     "width": 426,
     "height": 240,
     "videoBitrate": "600k",
@@ -41,5 +43,13 @@
     "height": 1080,
     "videoBitrate": "8000k",
     "audioBitrate": "192k"
+  },
+  "1440p": {
+    "active": false,
+    "width": 2560,
+    "height": 1440,
+    "videoBitrate": "12000k",
+    "audioBitrate": "192k",
+    "label": "2K"
   }
 }

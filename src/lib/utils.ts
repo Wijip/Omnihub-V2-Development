@@ -35,3 +35,20 @@ export function formatDuration(seconds?: number | string | null): string {
   }
   return `${mins}:${pad(remainingSecs)}`;
 }
+
+const ONE_MB = 1024 * 1024;
+const ONE_GB = 1024 * 1024 * 1024;
+const FIVE_GB = 5 * ONE_GB;
+
+/**
+ * Formatter ukuran storage dinamis:
+ * - Di bawah 5 GB -> format dalam MB (contoh: 512.0 MB, 4608.5 MB)
+ * - 5 GB ke atas -> format dalam GB 1 desimal (contoh: 5.0 GB, 6.0 GB, 6.1 GB)
+ */
+export function formatStorageSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.0 MB';
+  if (bytes < FIVE_GB) {
+    return `${(bytes / ONE_MB).toFixed(1)} MB`;
+  }
+  return `${(bytes / ONE_GB).toFixed(1)} GB`;
+}

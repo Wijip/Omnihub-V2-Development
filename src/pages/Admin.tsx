@@ -1,16 +1,18 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import useSWR from 'swr';
+import { io } from 'socket.io-client';
 import api from '../lib/api';
 import { 
   BarChart2, Users, Play, Eye, TrendingUp, TrendingDown, 
   Loader2, ChevronRight, Settings, Save, PieChart, 
   Cpu, HardDrive, Activity, Clock, AlertCircle, CheckCircle2,
-  MessageSquare, EyeOff, Trash2, X, Lock, Database, Calendar, RotateCcw
+  MessageSquare, EyeOff, Trash2, X, Lock, Database, Calendar, RotateCcw,
+  Power, ShieldCheck, Sparkles, Radio, RefreshCw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { TableRowSkeleton } from '../components/Skeleton';
-import { cn } from '../lib/utils';
+import { cn, formatStorageSize } from '../lib/utils';
 import { 
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, 
   ResponsiveContainer, BarChart, Bar, Cell
@@ -24,7 +26,7 @@ export default function AdminPage() {
     revalidateOnFocus: true
   });
 
-  const { data: queueData } = useSWR('/admin/queue', fetcher, {
+  const { data: queueData, mutate: mutateQueue } = useSWR('/admin/queue', fetcher, {
     refreshInterval: 2000 // Very fast refresh for queue
   });
 
@@ -34,10 +36,89 @@ export default function AdminPage() {
   const { data: commentsData, mutate: mutateComments } = useSWR('/admin/comments', fetcher);
 
   const [settings, setSettings] = useState<any[]>([]);
+  const [encodingResolutions, setEncodingResolutions] = useState<Record<string, boolean>>({
+    '144p': false,
+    '240p': false,
+    '360p': true,
+    '480p': true,
+    '720p': true,
+    '1080p': true,
+    '1440p': false,
+  });
+  const [resolutionWarning, setResolutionWarning] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'stats' | 'settings' | 'users' | 'reports' | 'comments' | 'programs'>('stats');
+  const { data: dbHealth, mutate: mutateDbHealth } = useSWR(
+    activeTab === 'stats' ? '/admin/database-health' : null,
+    fetcher,
+    {
+      refreshInterval: 45000, // Auto-refresh setiap 45 detik (Fase 7)
+      revalidateOnFocus: true
+    }
+  );
+  const [isRefreshingDb, setIsRefreshingDb] = useState(false);
+
+  const { data: storageHealth, mutate: mutateStorageHealth } = useSWR(
+    activeTab === 'stats' || activeTab === 'settings' ? '/admin/storage-health' : null,
+    fetcher,
+    {
+      refreshInterval: 45000,
+      revalidateOnFocus: true
+    }
+  );
+  const [isRefreshingStorage, setIsRefreshingStorage] = useState(false);
+  const [storageQuotaMode, setStorageQuotaMode] = useState<'unlimited' | 'custom'>('unlimited');
+  const [storageQuotaInputGB, setStorageQuotaInputGB] = useState<string>('');
+
+  const handleRefreshStorageHealth = async () => {
+    setIsRefreshingStorage(true);
+    try {
+      const res = await api.get('/admin/storage-health?refresh=1');
+      mutateStorageHealth(res.data, false);
+    } catch (err) {
+      console.error('Failed to refresh storage health:', err);
+    } finally {
+      setIsRefreshingStorage(false);
+    }
+  };
+
+  const handleRefreshDbHealth = async () => {
+    setIsRefreshingDb(true);
+    try {
+      const res = await api.get('/admin/database-health?refresh=1');
+      mutateDbHealth(res.data, false);
+    } catch (err) {
+      console.error('Failed to refresh database health:', err);
+    } finally {
+      setIsRefreshingDb(false);
+    }
+  };
+
+  const formatDbBytesUI = (bytes: number = 0) => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    const kb = bytes / 1024;
+    if (kb < 1024) return `${kb.toFixed(1)} KB`;
+    const mb = kb / 1024;
+    if (mb < 1024) return `${mb.toFixed(2)} MB`;
+    return `${(mb / 1024).toFixed(2)} GB`;
+  };
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
-  const [restartState, setRestartState] = useState<'idle' | 'confirm' | 'restarting' | 'done' | 'error'>('idle');
-  const [restartMessage, setRestartMessage] = useState<string | null>(null);
+
+  // System Control Center States (Fase 3 & 5)
+  const [lifecycleModal, setLifecycleModal] = useState<'restart' | 'shutdown' | null>(null);
+  const [lifecycleState, setLifecycleState] = useState<'idle' | 'restarting' | 'shutting_down' | 'offline' | 'done' | 'error'>('idle');
+  const [lifecycleMessage, setLifecycleMessage] = useState<string | null>(null);
+
+  const [isCheckingSystem, setIsCheckingSystem] = useState(false);
+  const [showCheckModal, setShowCheckModal] = useState(false);
+  const [systemCheckResult, setSystemCheckResult] = useState<any | null>(null);
+
+  const [isCleaningSystem, setIsCleaningSystem] = useState(false);
+  const [showCleanupModal, setShowCleanupModal] = useState(false);
+  const [cleanupResult, setCleanupResult] = useState<any | null>(null);
+
+  const [isReconcilingQueue, setIsReconcilingQueue] = useState(false);
+
   const restartTimerRef = useRef<number | null>(null);
   const isMountedRef = useRef(true);
 
@@ -51,24 +132,124 @@ export default function AdminPage() {
     };
   }, []);
 
+  // Real-time Socket.IO Lifecycle Listener
+  useEffect(() => {
+    let socket: any;
+    try {
+      socket = io();
+      socket.on('system-lifecycle', (payload: any) => {
+        if (!isMountedRef.current) return;
+        if (payload?.action === 'restart') {
+          setLifecycleState('restarting');
+          setLifecycleMessage(payload.message || 'Server sedang merestart...');
+        } else if (payload?.action === 'shutdown') {
+          setLifecycleState('offline');
+          setLifecycleMessage(payload.message || 'Server telah dimatikan secara aman.');
+        }
+      });
+      socket.on('queue-reconciled', () => {
+        if (!isMountedRef.current) return;
+        mutateQueue();
+        mutateStats();
+      });
+    } catch {
+      // Ignore if socket client fails
+    }
+    return () => {
+      if (socket) socket.disconnect();
+    };
+  }, []);
+
+  // System Control Actions [1] - [4] & Queue Reconcile (Fase 5)
+  const handleReconcileQueue = async () => {
+    if (isReconcilingQueue) return;
+    setIsReconcilingQueue(true);
+    try {
+      const res = await api.post('/admin/queue/reconcile');
+      if (!isMountedRef.current) return;
+      await mutateQueue();
+      await mutateStats();
+      const count = res.data?.reconciledCount || 0;
+      setLifecycleMessage(count > 0 
+        ? `Berhasil membersihkan ${count} task zombie antrean.` 
+        : 'Antrean encoding sudah bersih dan sinkron.');
+      setLifecycleState('done');
+      setTimeout(() => {
+        if (isMountedRef.current) {
+          setLifecycleMessage(null);
+          setLifecycleState('idle');
+        }
+      }, 4000);
+    } catch (err: any) {
+      if (!isMountedRef.current) return;
+      setLifecycleMessage(err?.response?.data?.error || 'Gagal merekonsiliasi antrean.');
+      setLifecycleState('error');
+    } finally {
+      if (isMountedRef.current) {
+        setIsReconcilingQueue(false);
+      }
+    }
+  };
+
+  const handleSystemCheck = async () => {
+    if (isCheckingSystem) return;
+    setIsCheckingSystem(true);
+    try {
+      const res = await api.get('/admin/system-check');
+      if (!isMountedRef.current) return;
+      setSystemCheckResult(res.data);
+      setShowCheckModal(true);
+    } catch (err: any) {
+      if (!isMountedRef.current) return;
+      setLifecycleState('error');
+      setLifecycleMessage(err?.response?.data?.error || 'Gagal memuat diagnosa Cek Sistem.');
+    } finally {
+      if (isMountedRef.current) {
+        setIsCheckingSystem(false);
+      }
+    }
+  };
+
+  const handleSystemCleanup = async (dryRun = false) => {
+    if (isCleaningSystem) return;
+    setIsCleaningSystem(true);
+    try {
+      const res = await api.post('/admin/system-cleanup', { dryRun });
+      if (!isMountedRef.current) return;
+      setCleanupResult(res.data);
+      setShowCleanupModal(true);
+      await mutateStats();
+      await mutateQueue();
+    } catch (err: any) {
+      if (!isMountedRef.current) return;
+      setLifecycleState('error');
+      setLifecycleMessage(err?.response?.data?.error || 'Gagal menjalankan pembersihan sistem.');
+    } finally {
+      if (isMountedRef.current) {
+        setIsCleaningSystem(false);
+      }
+    }
+  };
+
   const handleConfirmRestart = async () => {
     const previousStartedAt = stats?.serverStartedAt || null;
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
     }
-    setRestartState('restarting');
-    setRestartMessage('Mengirim sinyal restart ke server...');
+    setLifecycleModal(null);
+    setLifecycleState('restarting');
+    setLifecycleMessage('Mengirim sinyal restart ke server...');
 
     try {
       await api.post('/admin/restart');
       if (!isMountedRef.current) return;
-      setRestartMessage('Menunggu proses server aktif kembali...');
+      setLifecycleMessage('Server sedang drain & memuat ulang proses backend...');
 
       const pollServerBackOnline = async (attempt: number) => {
         if (!isMountedRef.current) return;
-        if (attempt > 25) {
-          setRestartState('error');
-          setRestartMessage('Server belum merespons ulang. Jika tidak berjalan via run_dev.bat, jalankan ulang npm run dev secara manual.');
+        if (attempt > 30) {
+          setLifecycleState('error');
+          setLifecycleMessage('Server belum merespons ulang. Jika tidak berjalan via run_dev.bat, jalankan npm run dev secara manual.');
           return;
         }
         try {
@@ -77,29 +258,94 @@ export default function AdminPage() {
           const nextStartedAt = res.data?.serverStartedAt || null;
           if (!previousStartedAt || nextStartedAt !== previousStartedAt) {
             await mutateStats(res.data, false);
-            setRestartState('done');
-            setRestartMessage('Server berhasil restart dan sudah aktif kembali.');
+            setLifecycleState('done');
+            setLifecycleMessage('Server berhasil restart dan sudah aktif kembali.');
             restartTimerRef.current = window.setTimeout(() => {
               if (isMountedRef.current) {
-                setRestartState('idle');
-                setRestartMessage(null);
+                setLifecycleState('idle');
+                setLifecycleMessage(null);
               }
             }, 5000);
             return;
           }
         } catch {
-          // Server masih proses mematikan & menyalakan ulang
+          // Server masih proses restart
         }
         restartTimerRef.current = window.setTimeout(() => pollServerBackOnline(attempt + 1), 1500);
       };
 
-      restartTimerRef.current = window.setTimeout(() => pollServerBackOnline(1), 1200);
+      restartTimerRef.current = window.setTimeout(() => pollServerBackOnline(1), 1500);
     } catch (err: any) {
       if (!isMountedRef.current) return;
-      setRestartState('error');
-      setRestartMessage(err?.response?.data?.error || 'Gagal mengirim perintah restart server.');
+      setLifecycleState('error');
+      setLifecycleMessage(err?.response?.data?.error || 'Gagal mengirim sinyal restart server.');
     }
   };
+
+  const handleConfirmShutdown = async () => {
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+    }
+    setLifecycleModal(null);
+    setLifecycleState('shutting_down');
+    setLifecycleMessage('Mengirim sinyal shutdown aman ke server...');
+
+    try {
+      await api.post('/admin/shutdown');
+      if (!isMountedRef.current) return;
+      setLifecycleState('offline');
+      setLifecycleMessage('Server telah dimatikan secara aman (Exit Code 0). Silakan nyalakan kembali melalui terminal jika ingin melanjutkan.');
+    } catch (err: any) {
+      if (!isMountedRef.current) return;
+      setLifecycleState('error');
+      setLifecycleMessage(err?.response?.data?.error || 'Gagal mengirim sinyal shutdown server.');
+    }
+  };
+
+  // Keyboard Shortcuts [1] - [4] & Escape dengan Focus Guard Ketat (Task 3.2)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Abaikan jika tombol modifier aktif (Ctrl, Alt, Meta)
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      // Escape menutup modal yang terbuka
+      if (e.key === 'Escape') {
+        if (showCheckModal || showCleanupModal || lifecycleModal) {
+          e.preventDefault();
+          setShowCheckModal(false);
+          setShowCleanupModal(false);
+          setLifecycleModal(null);
+          return;
+        }
+      }
+
+      // Focus Guard Ketat: Abaikan jika target input, textarea, select, contenteditable
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName?.toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable) {
+          return;
+        }
+      }
+
+      if (e.key === '1') {
+        e.preventDefault();
+        handleSystemCheck();
+      } else if (e.key === '2') {
+        e.preventDefault();
+        handleSystemCleanup(false);
+      } else if (e.key === '3') {
+        e.preventDefault();
+        setLifecycleModal('restart');
+      } else if (e.key === '4') {
+        e.preventDefault();
+        setLifecycleModal('shutdown');
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showCheckModal, showCleanupModal, lifecycleModal, isCheckingSystem, isCleaningSystem, lifecycleState]);
   
   const [programsList, setProgramsList] = useState<any[]>([]);
   const [studentProgressList, setStudentProgressList] = useState<any[]>([]);
@@ -151,6 +397,27 @@ export default function AdminPage() {
     if (settingsData) {
       if (Array.isArray(settingsData)) {
         setSettings(settingsData);
+        const resItem = settingsData.find((s: any) => s.setting_key === 'encoding_resolutions');
+        if (resItem?.setting_value) {
+          try {
+            const parsed = typeof resItem.setting_value === 'string'
+              ? JSON.parse(resItem.setting_value)
+              : resItem.setting_value;
+            if (parsed && typeof parsed === 'object') {
+              setEncodingResolutions(prev => ({ ...prev, ...parsed }));
+            }
+          } catch {
+            /* ignore invalid JSON */
+          }
+        }
+        const quotaItem = settingsData.find((s: any) => s.setting_key === 'storage_quota_gb');
+        if (quotaItem && quotaItem.setting_value && Number(quotaItem.setting_value) > 0) {
+          setStorageQuotaMode('custom');
+          setStorageQuotaInputGB(String(quotaItem.setting_value));
+        } else {
+          setStorageQuotaMode('unlimited');
+          setStorageQuotaInputGB('');
+        }
       } else if (typeof settingsData === 'object') {
         const arr = [
           { setting_key: 'max_upload_size_mb', setting_value: String((settingsData.maxUploadSizeGB || 5) * 1024) },
@@ -204,16 +471,62 @@ export default function AdminPage() {
     }
   };
 
+  const activeResolutionCount = Object.values(encodingResolutions).filter(Boolean).length;
+
+  const toggleResolution = (resKey: string) => {
+    const nextValue = !encodingResolutions[resKey];
+    if (!nextValue && activeResolutionCount <= 1) {
+      setResolutionWarning('Minimal 1 resolusi encoding harus tetap aktif.');
+      setTimeout(() => setResolutionWarning(null), 3500);
+      return;
+    }
+    setResolutionWarning(null);
+    setEncodingResolutions(prev => ({ ...prev, [resKey]: nextValue }));
+  };
+
+  const applyResolutionPreset = (preset: 'hemat' | 'hd' | 'full2k') => {
+    setResolutionWarning(null);
+    if (preset === 'hemat') {
+      setEncodingResolutions({ '144p': false, '240p': false, '360p': true, '480p': true, '720p': false, '1080p': false, '1440p': false });
+    } else if (preset === 'hd') {
+      setEncodingResolutions({ '144p': false, '240p': false, '360p': true, '480p': true, '720p': true, '1080p': true, '1440p': false });
+    } else {
+      setEncodingResolutions({ '144p': true, '240p': true, '360p': true, '480p': true, '720p': true, '1080p': true, '1440p': true });
+    }
+  };
+
   const handleSaveSettings = async () => {
+    if (activeResolutionCount === 0) {
+      setResolutionWarning('Minimal 1 resolusi encoding harus aktif sebelum menyimpan.');
+      return;
+    }
+    if (storageQuotaMode === 'custom') {
+      const parsedQuota = Number(storageQuotaInputGB);
+      if (!Number.isFinite(parsedQuota) || parsedQuota <= 0) {
+        setResolutionWarning('Batas kuota storage (GB) harus berupa angka lebih dari 0.');
+        return;
+      }
+    }
     setSaveStatus('saving');
+    setResolutionWarning(null);
     try {
-      const payload = settings.map(s => ({ key: s.setting_key, value: s.setting_value }));
+      const payload = [
+        ...settings
+          .filter(s => s.setting_key !== 'encoding_resolutions' && s.setting_key !== 'storage_quota_gb')
+          .map(s => ({ key: s.setting_key, value: s.setting_value })),
+        { key: 'encoding_resolutions', value: JSON.stringify(encodingResolutions) },
+        { key: 'storage_quota_gb', value: storageQuotaMode === 'custom' ? storageQuotaInputGB : '' }
+      ];
       await api.post('/admin/settings', { settings: payload });
       setSaveStatus('success');
       mutateSettings();
+      mutateStorageHealth();
       setTimeout(() => setSaveStatus(null), 3000);
-    } catch (err) {
+    } catch (err: any) {
       setSaveStatus('error');
+      if (err?.response?.data?.error) {
+        setResolutionWarning(err.response.data.error);
+      }
     }
   };
 
@@ -274,67 +587,111 @@ export default function AdminPage() {
           </p>
         </div>
 
+        {/* System Control Bar & Actions */}
         <div className="flex flex-col items-stretch lg:items-end gap-3">
-          <div className="flex flex-wrap items-center lg:justify-end gap-2">
-            {restartState === 'confirm' ? (
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-xs">
-                <span className="font-bold text-rose-700 dark:text-rose-300">
-                  Restart server backend sekarang?
-                </span>
-                <button
-                  type="button"
-                  onClick={handleConfirmRestart}
-                  className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold transition-colors"
-                >
-                  Konfirmasi
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRestartState('idle')}
-                  className="px-2.5 py-1 rounded-lg bg-neutral-200 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 font-semibold hover:bg-neutral-300 dark:hover:bg-neutral-700 transition-colors"
-                >
-                  Batal
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={restartState === 'restarting'}
-                onClick={() => {
-                  setRestartState('confirm');
-                  setRestartMessage(null);
-                }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 hover:bg-neutral-200 dark:hover:bg-neutral-800 border border-neutral-200 dark:border-neutral-800 text-xs font-bold text-neutral-700 dark:text-neutral-200 transition-all disabled:opacity-60"
-              >
-                {restartState === 'restarting' ? (
-                  <Loader2 size={14} className="animate-spin text-brand-500" />
-                ) : (
-                  <RotateCcw size={14} />
-                )}
-                <span>{restartState === 'restarting' ? 'Merestart Server...' : 'Restart Server'}</span>
-              </button>
-            )}
+          {/* Action Bar [1]-[4] */}
+          <div className="flex flex-wrap items-center lg:justify-end gap-2 p-1.5 rounded-2xl bg-neutral-100/90 dark:bg-neutral-900/90 border border-neutral-200 dark:border-neutral-800 glass shadow-sm">
+            {/* [1] Cek Sistem */}
+            <button
+              type="button"
+              disabled={isCheckingSystem || lifecycleState === 'restarting' || lifecycleState === 'shutting_down'}
+              onClick={handleSystemCheck}
+              title="Shortcut: Tekan angka 1 pada keyboard"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all bg-white dark:bg-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-700/80 text-neutral-700 dark:text-neutral-200 border border-neutral-200/80 dark:border-neutral-700/60 shadow-sm disabled:opacity-50 active:scale-95"
+            >
+              <span className="px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-700 text-[10px] font-black text-neutral-600 dark:text-neutral-300">
+                1
+              </span>
+              {isCheckingSystem ? (
+                <Loader2 size={13} className="animate-spin text-emerald-500" />
+              ) : (
+                <Activity size={13} className="text-emerald-500" />
+              )}
+              <span>Cek Sistem</span>
+            </button>
+
+            {/* [2] Bersihkan Cache */}
+            <button
+              type="button"
+              disabled={isCleaningSystem || lifecycleState === 'restarting' || lifecycleState === 'shutting_down'}
+              onClick={() => handleSystemCleanup(false)}
+              title="Shortcut: Tekan angka 2 pada keyboard"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all bg-white dark:bg-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-700/80 text-neutral-700 dark:text-neutral-200 border border-neutral-200/80 dark:border-neutral-700/60 shadow-sm disabled:opacity-50 active:scale-95"
+            >
+              <span className="px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-700 text-[10px] font-black text-neutral-600 dark:text-neutral-300">
+                2
+              </span>
+              {isCleaningSystem ? (
+                <Loader2 size={13} className="animate-spin text-amber-500" />
+              ) : (
+                <Trash2 size={13} className="text-amber-500" />
+              )}
+              <span>Bersihkan Cache</span>
+            </button>
+
+            {/* [3] Restart Server */}
+            <button
+              type="button"
+              disabled={lifecycleState === 'restarting' || lifecycleState === 'shutting_down'}
+              onClick={() => setLifecycleModal('restart')}
+              title="Shortcut: Tekan angka 3 pada keyboard"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all bg-white dark:bg-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-700/80 text-neutral-700 dark:text-neutral-200 border border-neutral-200/80 dark:border-neutral-700/60 shadow-sm disabled:opacity-50 active:scale-95"
+            >
+              <span className="px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-700 text-[10px] font-black text-neutral-600 dark:text-neutral-300">
+                3
+              </span>
+              {lifecycleState === 'restarting' ? (
+                <Loader2 size={13} className="animate-spin text-cyan-500" />
+              ) : (
+                <RotateCcw size={13} className="text-cyan-500" />
+              )}
+              <span>{lifecycleState === 'restarting' ? 'Merestart...' : 'Restart Server'}</span>
+            </button>
+
+            {/* [4] Shutdown */}
+            <button
+              type="button"
+              disabled={lifecycleState === 'restarting' || lifecycleState === 'shutting_down' || lifecycleState === 'offline'}
+              onClick={() => setLifecycleModal('shutdown')}
+              title="Shortcut: Tekan angka 4 pada keyboard"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all bg-white dark:bg-neutral-800 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-rose-700 dark:text-rose-400 border border-rose-200/80 dark:border-rose-500/30 shadow-sm disabled:opacity-50 active:scale-95"
+            >
+              <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-[10px] font-black text-rose-600 dark:text-rose-300">
+                4
+              </span>
+              {lifecycleState === 'shutting_down' ? (
+                <Loader2 size={13} className="animate-spin text-rose-500" />
+              ) : (
+                <Power size={13} className="text-rose-500" />
+              )}
+              <span>{lifecycleState === 'shutting_down' ? 'Mematikan...' : 'Shutdown'}</span>
+            </button>
           </div>
 
-          {restartMessage && (
+          {/* Feedback & Lifecycle Status Banners */}
+          {lifecycleMessage && (
             <div
               className={cn(
-                'inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border',
-                restartState === 'done'
+                'inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-all',
+                lifecycleState === 'done'
                   ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30'
-                  : restartState === 'error'
+                  : lifecycleState === 'error'
                   ? 'bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30'
+                  : lifecycleState === 'offline'
+                  ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30'
                   : 'bg-brand-50 dark:bg-brand-500/10 text-brand-700 dark:text-brand-300 border-brand-200 dark:border-brand-500/30'
               )}
             >
-              {restartState === 'done' ? (
+              {lifecycleState === 'done' ? (
                 <CheckCircle2 size={13} />
-              ) : restartState === 'error' ? (
+              ) : lifecycleState === 'error' ? (
                 <AlertCircle size={13} />
+              ) : lifecycleState === 'offline' ? (
+                <Power size={13} />
               ) : (
                 <Loader2 size={13} className="animate-spin" />
               )}
-              <span>{restartMessage}</span>
+              <span>{lifecycleMessage}</span>
             </div>
           )}
 
@@ -434,28 +791,45 @@ export default function AdminPage() {
               </div>
             </div>
 
-            {/* Encoding Queue */}
+            {/* Encoding Queue (Fase 5.5) */}
             <div className="glass rounded-[2.5rem] p-8 border border-neutral-100 dark:border-neutral-800 flex flex-col min-w-0">
               <div className="flex items-center justify-between mb-6">
                 <h3 className="font-black text-lg font-display flex items-center gap-2">
                   <Clock size={20} className="text-brand-500" /> Encoding Queue
                 </h3>
-                <span className="px-3 py-1 rounded-full bg-brand-50 dark:bg-brand-500/10 text-brand-600 dark:text-brand-400 text-[10px] font-black uppercase tracking-widest">
-                  {queueData?.pending ?? (Array.isArray(queueData) ? queueData.length : 0)} Active
-                </span>
+                <div className="flex items-center gap-2">
+                  {queueData?.totalStalled > 0 && (
+                    <button
+                      type="button"
+                      disabled={isReconcilingQueue}
+                      onClick={handleReconcileQueue}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all disabled:opacity-50 active:scale-95"
+                      title="Bersihkan task yang tidak memiliki worker aktif di memori"
+                    >
+                      {isReconcilingQueue ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} />}
+                      <span>Bersihkan Macet ({queueData.totalStalled})</span>
+                    </button>
+                  )}
+                  <span className="px-3 py-1 rounded-full bg-brand-50 dark:bg-brand-500/10 text-brand-600 dark:text-brand-400 text-[10px] font-black uppercase tracking-widest">
+                    {queueData?.pending ?? 0} Active
+                  </span>
+                </div>
               </div>
 
               <div className="flex-1 space-y-4 overflow-y-auto no-scrollbar max-h-[400px]">
-                {(queueData?.processing || (Array.isArray(queueData) ? queueData.filter((v: any) => v.status === 'processing') : []))?.map((video: any) => (
+                {queueData?.processing?.map((video: any) => (
                   <QueueItem key={video.id} video={video} status="processing" />
                 ))}
-                {(queueData?.waiting || (Array.isArray(queueData) ? queueData.filter((v: any) => v.status !== 'processing') : []))?.map((video: any) => (
+                {queueData?.waiting?.map((video: any) => (
                   <QueueItem key={video.id} video={video} status="waiting" />
                 ))}
-                {(!queueData?.processing?.length && !queueData?.waiting?.length && (!Array.isArray(queueData) || queueData.length === 0)) && (
+                {queueData?.stalled?.map((video: any) => (
+                  <QueueItem key={video.id} video={video} status="stalled" onClear={handleReconcileQueue} />
+                ))}
+                {(!queueData?.processing?.length && !queueData?.waiting?.length && (!queueData?.stalled || queueData.stalled.length === 0)) && (
                   <div className="flex flex-col items-center justify-center py-12 text-neutral-400">
-                    <CheckCircle2 size={32} className="mb-2 opacity-20" />
-                    <p className="text-xs font-bold uppercase tracking-widest">Queue is empty</p>
+                    <CheckCircle2 size={32} className="mb-2 opacity-20 text-emerald-500" />
+                    <p className="text-xs font-bold uppercase tracking-widest">Queue is empty & healthy</p>
                   </div>
                 )}
               </div>
@@ -494,6 +868,270 @@ export default function AdminPage() {
               trend={stats?.totalViews?.trend || 0}
               color="orange"
             />
+          </div>
+
+          {/* Database Health & Storage Card (Fase 7) */}
+          <div className="glass border border-neutral-100 dark:border-neutral-800 rounded-[2.5rem] p-8 space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className={cn(
+                  "p-3.5 rounded-2xl",
+                  dbHealth?.connected === false
+                    ? "bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400"
+                    : "bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                )}>
+                  <Database size={24} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h2 className="text-xl font-black text-neutral-900 dark:text-white font-display">
+                      Database Health & Storage
+                    </h2>
+                    <span className={cn(
+                      "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                      !dbHealth
+                        ? "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 border-neutral-200 dark:border-neutral-700"
+                        : dbHealth.connected
+                          ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+                          : "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30"
+                    )}>
+                      {!dbHealth ? 'Checking...' : dbHealth.connected ? 'Connected' : 'Disconnected'}
+                    </span>
+                    {dbHealth?.cached && (
+                      <span className="text-[10px] font-bold text-neutral-400 bg-neutral-100 dark:bg-neutral-800 px-2 py-0.5 rounded-md">
+                        Cached ({dbHealth.cacheTtlSeconds || 45}s)
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-neutral-400 font-semibold mt-0.5">
+                    {dbHealth?.schemaName || 'omnihub_reporting'}
+                    {dbHealth?.engineVersion ? ` • MySQL ${dbHealth.engineVersion}` : ''}
+                    {dbHealth?.checkedAt ? ` • Last checked: ${new Date(dbHealth.checkedAt).toLocaleTimeString('id-ID')}` : ''}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRefreshDbHealth}
+                disabled={isRefreshingDb}
+                className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-800 dark:text-neutral-200 font-black text-xs uppercase tracking-wider transition-all active:scale-95 disabled:opacity-50 self-start sm:self-center"
+              >
+                <RefreshCw size={14} className={isRefreshingDb ? 'animate-spin' : ''} />
+                <span>{isRefreshingDb ? 'Refreshing...' : 'Refresh'}</span>
+              </button>
+            </div>
+
+            {dbHealth?.connected === false ? (
+              <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2.5">
+                <AlertCircle size={16} className="shrink-0" />
+                <span>Koneksi database terputus: {dbHealth.error || 'Tidak dapat menjangkau MySQL server.'}</span>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <div className="lg:col-span-5 grid grid-cols-2 gap-4">
+                  <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Latency</div>
+                    <div className="text-xl font-black text-neutral-900 dark:text-white mt-1">
+                      {dbHealth?.latencyMs !== null && dbHealth?.latencyMs !== undefined ? `${dbHealth.latencyMs} ms` : '—'}
+                    </div>
+                    <div className="text-[11px] font-semibold text-neutral-400 mt-0.5">
+                      Pool max {dbHealth?.pool?.connectionLimit ?? 50}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Total Size</div>
+                    <div className="text-xl font-black text-neutral-900 dark:text-white mt-1">
+                      {formatDbBytesUI(dbHealth?.size?.totalBytes || 0)}
+                    </div>
+                    <div className="text-[11px] font-semibold text-neutral-400 mt-0.5">
+                      {dbHealth?.size?.tableCount ?? 0} Tabel
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Data Size</div>
+                    <div className="text-lg font-black text-brand-600 dark:text-brand-400 mt-1">
+                      {formatDbBytesUI(dbHealth?.size?.dataBytes || 0)}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Index Size</div>
+                    <div className="text-lg font-black text-purple-600 dark:text-purple-400 mt-1">
+                      {formatDbBytesUI(dbHealth?.size?.indexBytes || 0)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-7 p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                  <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400 mb-3">
+                    Top 5 Tabel Terbesar
+                  </div>
+                  {!dbHealth?.topTables?.length ? (
+                    <div className="text-xs text-neutral-400 py-4 text-center font-semibold">
+                      Belum ada metadata tabel tersedia.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {dbHealth.topTables.map((tbl: any) => (
+                        <div key={tbl.name} className="flex items-center justify-between text-xs py-1.5 border-b border-neutral-100 dark:border-neutral-800/70 last:border-0">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono font-bold text-neutral-800 dark:text-neutral-200 truncate">{tbl.name}</span>
+                            <span className="text-[10px] text-neutral-400 shrink-0">~{Number(tbl.estimatedRows || 0).toLocaleString()} rows</span>
+                          </div>
+                          <span className="font-black text-neutral-700 dark:text-neutral-300 shrink-0 ml-3">
+                            {formatDbBytesUI(tbl.totalBytes)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* OmniHub Storage & Free Space Card (Fase 8) */}
+          <div className="glass border border-neutral-100 dark:border-neutral-800 rounded-[2.5rem] p-8 space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className={cn(
+                  "p-3.5 rounded-2xl",
+                  storageHealth?.status === 'over_quota'
+                    ? "bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400"
+                    : storageHealth?.status === 'warning_low_space'
+                      ? "bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                      : "bg-brand-50 dark:bg-brand-500/10 text-brand-600 dark:text-brand-400"
+                )}>
+                  <HardDrive size={24} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h2 className="text-xl font-black text-neutral-900 dark:text-white font-display">
+                      OmniHub Storage & Free Space
+                    </h2>
+                    <span className={cn(
+                      "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                      !storageHealth
+                        ? "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 border-neutral-200 dark:border-neutral-700"
+                        : storageHealth.status === 'over_quota'
+                          ? "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30"
+                          : storageHealth.status === 'warning_low_space'
+                            ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30"
+                            : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+                    )}>
+                      {!storageHealth
+                        ? 'Checking...'
+                        : storageHealth.status === 'over_quota'
+                          ? 'Over Quota'
+                          : storageHealth.status === 'warning_low_space'
+                            ? 'Low Space (≤ 5%)'
+                            : 'Healthy'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-neutral-400 font-semibold mt-0.5">
+                    Mode: {storageHealth?.storageQuotaGB ? `Kuota Khusus ${storageHealth.storageQuotaGB} GB` : 'Ikuti Free Disk (Unlimited)'}
+                    {storageHealth?.checkedAt ? ` • Last checked: ${new Date(storageHealth.checkedAt).toLocaleTimeString('id-ID')}` : ''}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRefreshStorageHealth}
+                disabled={isRefreshingStorage}
+                className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-800 dark:text-neutral-200 font-black text-xs uppercase tracking-wider transition-all active:scale-95 disabled:opacity-50 self-start sm:self-center"
+              >
+                <RefreshCw size={14} className={isRefreshingStorage ? 'animate-spin' : ''} />
+                <span>{isRefreshingStorage ? 'Refreshing...' : 'Refresh'}</span>
+              </button>
+            </div>
+
+            {(storageHealth?.status === 'warning_low_space' || storageHealth?.status === 'over_quota') && (
+              <div className={cn(
+                "p-4 rounded-2xl border text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+                storageHealth.status === 'over_quota'
+                  ? "bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300"
+                  : "bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300"
+              )}>
+                <div className="flex items-center gap-2.5">
+                  <AlertCircle size={18} className="shrink-0" />
+                  <span>
+                    Peringatan Ruang Penyimpanan: Sisa ruang efektif tinggal {storageHealth.freePercent}% ({formatStorageSize(storageHealth.effectiveFreeBytes)}). Segera bersihkan file temp/arsip atau sesuaikan batas kuota.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className="px-3.5 py-1.5 rounded-xl bg-white/80 dark:bg-black/40 text-neutral-900 dark:text-white font-black text-[11px] shrink-0 hover:opacity-90"
+                >
+                  Atur Kuota
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-5 space-y-4">
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Used Size</div>
+                    <div className="text-lg font-black text-neutral-900 dark:text-white mt-1">
+                      {formatStorageSize(storageHealth?.appUsedBytes || 0)}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Free Size</div>
+                    <div className="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1">
+                      {formatStorageSize(storageHealth?.effectiveFreeBytes || 0)}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400">
+                      {storageHealth?.quotaBytes ? 'Kuota' : 'Disk Total'}
+                    </div>
+                    <div className="text-lg font-black text-brand-600 dark:text-brand-400 mt-1">
+                      {formatStorageSize(storageHealth?.effectiveCapacityBytes || 0)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-bold">
+                    <span className="text-neutral-500">Pemakaian Efektif</span>
+                    <span className="text-neutral-900 dark:text-white">{storageHealth?.usagePercent ?? 0}% (Sisa {storageHealth?.freePercent ?? 100}%)</span>
+                  </div>
+                  <div className="w-full h-3 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden">
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-all duration-500",
+                        storageHealth?.status === 'over_quota'
+                          ? "bg-rose-500"
+                          : storageHealth?.status === 'warning_low_space'
+                            ? "bg-amber-500"
+                            : "bg-brand-600"
+                      )}
+                      style={{ width: `${Math.min(100, Math.max(2, storageHealth?.usagePercent || 0))}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-neutral-400 font-semibold">
+                    Disk Fisik Free: {formatStorageSize(storageHealth?.diskFreeBytes || 0)} dari {formatStorageSize(storageHealth?.diskTotalBytes || 0)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+                <div className="text-[10px] font-black uppercase tracking-widest text-neutral-400 mb-3">
+                  Rincian Pemakaian Folder Media OmniHub
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {(storageHealth?.folders || []).map((folder: any) => (
+                    <div key={folder.name} className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-100 dark:border-neutral-800 text-xs">
+                      <span className="font-mono font-bold text-neutral-700 dark:text-neutral-300">/{folder.name}</span>
+                      <span className="font-black text-neutral-900 dark:text-white">{formatStorageSize(folder.bytes || 0)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* Top Videos Table */}
@@ -590,7 +1228,7 @@ export default function AdminPage() {
             </div>
             <button 
               onClick={handleSaveSettings}
-              disabled={saveStatus === 'saving'}
+              disabled={saveStatus === 'saving' || activeResolutionCount === 0}
               className="flex items-center justify-center gap-3 bg-brand-600 text-white px-10 py-4 rounded-2xl font-black hover:bg-brand-700 transition-all shadow-xl shadow-brand-500/20 disabled:opacity-50 active:scale-95"
             >
               {saveStatus === 'saving' ? <Loader2 className="animate-spin" size={22} /> : <Save size={22} />}
@@ -630,6 +1268,186 @@ export default function AdminPage() {
                   badge={stats?.resources?.hasNVENC ? 'DETECTED' : 'NOT FOUND'}
                 />
               </div>
+            </div>
+
+            {/* Encoding Resolutions (144p – 2K) */}
+            <div className="space-y-6 pt-4 border-t border-neutral-100 dark:border-neutral-800">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <label className="block text-[10px] font-black text-neutral-400 uppercase tracking-[0.2em]">
+                    Encoding Resolutions (144p – 2K)
+                  </label>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+                    Pilih resolusi output untuk antrean encoding berikutnya. Anti-upscale aktif otomatis untuk sumber beresolusi lebih rendah.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => applyResolutionPreset('hemat')}
+                    className="px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 transition-all"
+                  >
+                    Hemat (360p–480p)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyResolutionPreset('hd')}
+                    className="px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider bg-brand-50 dark:bg-brand-500/10 hover:bg-brand-100 dark:hover:bg-brand-500/20 text-brand-600 dark:text-brand-400 transition-all"
+                  >
+                    Standar HD (360p–1080p)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyResolutionPreset('full2k')}
+                    className="px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider bg-purple-50 dark:bg-purple-500/10 hover:bg-purple-100 dark:hover:bg-purple-500/20 text-purple-600 dark:text-purple-400 transition-all"
+                  >
+                    Penuh s.d. 2K
+                  </button>
+                </div>
+              </div>
+
+              {resolutionWarning && (
+                <div className="flex items-center gap-2.5 p-4 rounded-2xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-bold">
+                  <AlertCircle size={16} className="shrink-0" />
+                  <span>{resolutionWarning}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {[
+                  { key: '144p', label: '144p', dims: '256×144', bitrate: '100k', badge: 'Ultra Hemat' },
+                  { key: '240p', label: '240p', dims: '426×240', bitrate: '200k', badge: 'Hemat Data' },
+                  { key: '360p', label: '360p', dims: '640×360', bitrate: '350k', badge: 'Mobile' },
+                  { key: '480p', label: '480p', dims: '854×480', bitrate: '600k', badge: 'SD' },
+                  { key: '720p', label: '720p (HD)', dims: '1280×720', bitrate: '1200k', badge: 'HD' },
+                  { key: '1080p', label: '1080p (Full HD)', dims: '1920×1080', bitrate: '2500k', badge: 'FHD' },
+                  { key: '1440p', label: '1440p (2K QHD)', dims: '2560×1440', bitrate: '6000k', badge: '2K' },
+                ].map((tier) => {
+                  const isActive = Boolean(encodingResolutions[tier.key]);
+                  return (
+                    <button
+                      key={tier.key}
+                      type="button"
+                      onClick={() => toggleResolution(tier.key)}
+                      className={`text-left p-5 rounded-2xl border-2 transition-all flex flex-col justify-between gap-3 ${
+                        isActive
+                          ? tier.key === '1440p'
+                            ? 'border-purple-500 bg-purple-50/70 dark:bg-purple-500/10 shadow-lg shadow-purple-500/10'
+                            : 'border-brand-600 bg-brand-50/60 dark:bg-brand-500/10 shadow-lg shadow-brand-500/10'
+                          : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-900/40 opacity-70 hover:opacity-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between w-full">
+                        <span className="font-black text-sm text-neutral-900 dark:text-white">{tier.label}</span>
+                        <span className={`px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider ${
+                          isActive
+                            ? tier.key === '1440p'
+                              ? 'bg-purple-600 text-white'
+                              : 'bg-brand-600 text-white'
+                            : 'bg-neutral-200 dark:bg-neutral-800 text-neutral-500'
+                        }`}>
+                          {isActive ? 'AKTIF' : 'OFF'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] font-bold text-neutral-500 dark:text-neutral-400">
+                        <span>{tier.dims}</span>
+                        <span>~{tier.bitrate}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] font-semibold text-neutral-400">
+                Resolusi aktif terpilih: <span className="text-neutral-700 dark:text-neutral-200 font-black">{activeResolutionCount}</span> dari 7 tier. Minimal 1 resolusi harus selalu aktif.
+              </p>
+            </div>
+
+            {/* OmniHub Storage Quota (Fase 8.4) */}
+            <div className="space-y-6 pt-4 border-t border-neutral-100 dark:border-neutral-800">
+              <div>
+                <label className="block text-[10px] font-black text-neutral-400 uppercase tracking-[0.2em]">
+                  OmniHub Storage Quota
+                </label>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+                  Tentukan batas maksimal penyimpanan media OmniHub atau biarkan mengikuti sisa disk fisik secara otomatis.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setStorageQuotaMode('unlimited')}
+                  className={`text-left p-5 rounded-2xl border-2 transition-all ${
+                    storageQuotaMode === 'unlimited'
+                      ? 'border-brand-600 bg-brand-50/60 dark:bg-brand-500/10'
+                      : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-900/40 opacity-75 hover:opacity-100'
+                  }`}
+                >
+                  <div className="font-black text-sm text-neutral-900 dark:text-white">Ikuti Free Disk (Unlimited)</div>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+                    Menggunakan ruang disk fisik yang tersedia ({formatStorageSize(storageHealth?.diskFreeBytes || 0)} free dari {formatStorageSize(storageHealth?.diskTotalBytes || 0)}).
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStorageQuotaMode('custom');
+                    if (!storageQuotaInputGB) setStorageQuotaInputGB('50');
+                  }}
+                  className={`text-left p-5 rounded-2xl border-2 transition-all ${
+                    storageQuotaMode === 'custom'
+                      ? 'border-purple-500 bg-purple-50/60 dark:bg-purple-500/10'
+                      : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-900/40 opacity-75 hover:opacity-100'
+                  }`}
+                >
+                  <div className="font-black text-sm text-neutral-900 dark:text-white">Batas Kuota Khusus (GB)</div>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+                    Tetapkan batas kuota aplikasi dalam GB. Peringatan muncul saat sisa kuota ≤ 5%.
+                  </p>
+                </button>
+              </div>
+
+              {storageQuotaMode === 'custom' && (
+                <div className="max-w-md space-y-3">
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min="0.1"
+                      step="0.5"
+                      value={storageQuotaInputGB}
+                      onChange={(e) => setStorageQuotaInputGB(e.target.value)}
+                      placeholder="Contoh: 50"
+                      className="w-full bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl py-4 px-6 font-black text-xl focus:outline-none focus:ring-4 focus:ring-purple-500/10 focus:bg-white dark:focus:bg-black focus:border-purple-500 transition-all"
+                    />
+                    <div className="absolute right-6 top-1/2 -translate-y-1/2 text-neutral-400 font-black text-sm">GB</div>
+                  </div>
+
+                  {(() => {
+                    const quotaNum = Number(storageQuotaInputGB);
+                    const quotaBytes = quotaNum > 0 ? quotaNum * 1024 * 1024 * 1024 : 0;
+                    const diskTotal = storageHealth?.diskTotalBytes || 0;
+                    const appUsed = storageHealth?.appUsedBytes || 0;
+                    if (quotaNum > 0 && diskTotal > 0 && quotaBytes > diskTotal) {
+                      return (
+                        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-bold flex items-center gap-2">
+                          <AlertCircle size={15} className="shrink-0" />
+                          <span>Kuota ({quotaNum} GB) melebihi kapasitas disk fisik ({formatStorageSize(diskTotal)}).</span>
+                        </div>
+                      );
+                    }
+                    if (quotaNum > 0 && appUsed > 0 && quotaBytes < appUsed) {
+                      return (
+                        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-bold flex items-center gap-2">
+                          <AlertCircle size={15} className="shrink-0" />
+                          <span>Kuota ({quotaNum} GB) lebih kecil dari pemakaian saat ini ({formatStorageSize(appUsed)}). Data tidak akan dihapus, namun status akan Over Quota.</span>
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -943,6 +1761,27 @@ export default function AdminPage() {
             onClose={() => setDrawerUser(null)} 
           />
         )}
+        {showCheckModal && systemCheckResult && (
+          <SystemCheckModal
+            data={systemCheckResult}
+            onClose={() => setShowCheckModal(false)}
+            onRunCleanup={() => handleSystemCleanup(false)}
+          />
+        )}
+        {showCleanupModal && cleanupResult && (
+          <SystemCleanupModal
+            data={cleanupResult}
+            onClose={() => setShowCleanupModal(false)}
+          />
+        )}
+        {lifecycleModal && (
+          <LifecycleConfirmModal
+            mode={lifecycleModal}
+            isBusy={lifecycleState === 'restarting' || lifecycleState === 'shutting_down'}
+            onConfirm={lifecycleModal === 'restart' ? handleConfirmRestart : handleConfirmShutdown}
+            onClose={() => setLifecycleModal(null)}
+          />
+        )}
       </AnimatePresence>
     </div>
   );
@@ -1156,12 +1995,27 @@ function ResourceCard({ icon, label, value, unit, color }: { icon: React.ReactNo
   );
 }
 
-function QueueItem({ video, status }: { video: any, status: 'processing' | 'waiting' }) {
+function QueueItem({ video, status, onClear }: { video: any, status: 'processing' | 'waiting' | 'stalled', onClear?: () => void }) {
+  const isProcessing = status === 'processing';
+  const isStalled = status === 'stalled';
+
   return (
-    <div className="flex items-center gap-4 p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800 group">
-      <div className="w-12 h-12 rounded-xl bg-neutral-200 dark:bg-neutral-800 flex items-center justify-center flex-shrink-0">
-        {status === 'processing' ? (
+    <div className={cn(
+      "flex items-center gap-4 p-4 rounded-2xl border transition-all group",
+      isStalled 
+        ? "bg-amber-500/5 dark:bg-amber-500/10 border-amber-500/20" 
+        : "bg-neutral-50 dark:bg-neutral-900/50 border-neutral-100 dark:border-neutral-800"
+    )}>
+      <div className={cn(
+        "w-12 h-12 rounded-xl flex items-center justify-center flex-shrink-0",
+        isStalled 
+          ? "bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400"
+          : "bg-neutral-200 dark:bg-neutral-800"
+      )}>
+        {isProcessing ? (
           <Loader2 size={20} className="text-brand-500 animate-spin" />
+        ) : isStalled ? (
+          <AlertCircle size={20} className="text-amber-500" />
         ) : (
           <Clock size={20} className="text-neutral-400" />
         )}
@@ -1169,9 +2023,21 @@ function QueueItem({ video, status }: { video: any, status: 'processing' | 'wait
       <div className="flex-1 min-w-0">
         <p className="text-sm font-black truncate text-neutral-900 dark:text-white">{video.title}</p>
         <div className="flex items-center gap-2 mt-1">
-          <span className={`text-[9px] font-black uppercase tracking-widest ${status === 'processing' ? 'text-brand-500' : 'text-neutral-400'}`}>
-            {status === 'processing' ? `Encoding ${video.progress || 0}%` : 'Waiting in Queue'}
+          <span className={cn(
+            "text-[9px] font-black uppercase tracking-widest",
+            isProcessing ? "text-brand-500" : isStalled ? "text-amber-600 dark:text-amber-400 font-bold" : "text-neutral-400"
+          )}>
+            {isProcessing ? `Encoding ${video.progress || 0}%` : isStalled ? 'Task Macet / Zombie' : 'Waiting in Queue'}
           </span>
+          {isStalled && onClear && (
+            <button
+              type="button"
+              onClick={onClear}
+              className="text-[9px] font-black uppercase text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+            >
+              • Bersihkan
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -1231,5 +2097,345 @@ function EngineOption({ title, description, isActive, onClick, color, badge }: a
         </div>
       )}
     </button>
+  );
+}
+
+function SystemCheckModal({ data, onClose, onRunCleanup }: { data: any; onClose: () => void; onRunCleanup: () => void }) {
+  const isHealthy = data?.status === 'healthy';
+  const isWarning = data?.status === 'warning';
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <motion.div 
+        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+        className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+        onClick={onClose}
+      />
+      <motion.div 
+        initial={{ opacity: 0, scale: 0.95, y: 20 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.95, y: 20 }}
+        className="relative w-full max-w-2xl glass border border-neutral-200 dark:border-neutral-800 rounded-[2.5rem] p-6 md:p-8 shadow-2xl max-h-[90vh] overflow-y-auto no-scrollbar"
+      >
+        <button onClick={onClose} className="absolute top-6 right-6 p-2 text-neutral-400 hover:text-neutral-900 dark:hover:text-white bg-neutral-100 dark:bg-neutral-800 rounded-full transition-colors">
+          <X size={20} />
+        </button>
+
+        <div className="flex items-center gap-4 mb-6">
+          <div className="w-14 h-14 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 rounded-2xl flex items-center justify-center flex-shrink-0">
+            <Activity size={28} />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-xl md:text-2xl font-black text-neutral-900 dark:text-white font-display">
+                Diagnosa Sistem OmniHub
+              </h2>
+              <span className={cn(
+                "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider",
+                isHealthy 
+                  ? "bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400"
+                  : isWarning
+                  ? "bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400"
+                  : "bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-400"
+              )}>
+                {data?.status || 'Unknown'}
+              </span>
+            </div>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400 font-medium">
+              Hasil inspeksi langsung subsistem database, memori, penyimpanan berkas, dan antrean.
+            </p>
+          </div>
+        </div>
+
+        {/* Subsystem Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 mb-6">
+          {/* Database */}
+          <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[10px] font-black uppercase tracking-widest text-neutral-400 flex items-center gap-1.5">
+                <Database size={12} className="text-brand-500" /> Database MySQL
+              </span>
+              <span className={cn(
+                "text-[10px] font-bold px-2 py-0.5 rounded-full",
+                data?.database?.connected 
+                  ? "bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" 
+                  : "bg-rose-50 dark:bg-rose-500/10 text-rose-600"
+              )}>
+                {data?.database?.connected ? 'Terkoneksi' : 'Terputus'}
+              </span>
+            </div>
+            <div className="text-lg font-black text-neutral-900 dark:text-white">
+              {data?.database?.latencyMs ?? 0} ms
+            </div>
+            <p className="text-[11px] text-neutral-500 truncate mt-1">
+              {data?.database?.message || 'Pool aktif'}
+            </p>
+          </div>
+
+          {/* Server Runtime */}
+          <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[10px] font-black uppercase tracking-widest text-neutral-400 flex items-center gap-1.5">
+                <Clock size={12} className="text-cyan-500" /> Uptime Server
+              </span>
+              <span className="text-[10px] font-mono text-neutral-500">
+                Socket: {data?.server?.socketClients || 0} klien
+              </span>
+            </div>
+            <div className="text-lg font-black text-neutral-900 dark:text-white">
+              {data?.server?.uptimeSeconds != null
+                ? `${Math.floor(data.server.uptimeSeconds / 3600)}j ${Math.floor((data.server.uptimeSeconds % 3600) / 60)}m ${Math.floor(data.server.uptimeSeconds % 60)}d`
+                : '0d'}
+            </div>
+            <p className="text-[11px] text-neutral-500 mt-1">
+              App: {data?.server?.ports?.app || 3000} | RTMP: {data?.server?.ports?.rtmp || 1935} | HTTP: {data?.server?.ports?.nmsHttp || 8000}
+            </p>
+          </div>
+
+          {/* Memory */}
+          <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[10px] font-black uppercase tracking-widest text-neutral-400 flex items-center gap-1.5">
+                <Cpu size={12} className="text-purple-500" /> RAM & Heap
+              </span>
+              <span className="text-[10px] font-bold text-neutral-600 dark:text-neutral-300">
+                RSS: {data?.memoryAndCaches?.rssMb || 0} MB
+              </span>
+            </div>
+            <div className="text-lg font-black text-neutral-900 dark:text-white">
+              Heap: {data?.memoryAndCaches?.heapUsedMb || 0} MB
+            </div>
+            <p className="text-[11px] text-neutral-500 mt-1">
+              Watch Budgets: {data?.memoryAndCaches?.watchSessionBudgetsCount || 0} | Progress: {data?.memoryAndCaches?.encodingProgressMapCount || 0}
+            </p>
+          </div>
+
+          {/* Storage & Chunks */}
+          <div className="p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[10px] font-black uppercase tracking-widest text-neutral-400 flex items-center gap-1.5">
+                <HardDrive size={12} className="text-amber-500" /> Cache & Temp
+              </span>
+              <span className="text-[10px] font-bold text-neutral-600 dark:text-neutral-300">
+                {data?.temporaryStorage?.totalTempMb || '0.00 MB'}
+              </span>
+            </div>
+            <div className="text-lg font-black text-neutral-900 dark:text-white">
+              {data?.temporaryStorage?.chunksCount || 0} Chunks
+            </div>
+            <p className="text-[11px] text-neutral-500 mt-1">
+              Log FFmpeg: {data?.temporaryStorage?.logFilesCount || 0} berkas ({((data?.temporaryStorage?.logFilesBytes || 0) / (1024 * 1024)).toFixed(1)} MB)
+            </p>
+          </div>
+        </div>
+
+        {/* Hardware & Queue Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-2xl bg-neutral-100/80 dark:bg-neutral-900/80 border border-neutral-200 dark:border-neutral-800 text-xs mb-6">
+          <div className="flex items-center gap-2">
+            <span className="font-bold text-neutral-600 dark:text-neutral-300">Hardware Accel:</span>
+            <span className={cn(
+              "px-2 py-0.5 rounded font-black text-[10px]",
+              data?.media?.gpu?.hasNVENC ? "bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300" : "bg-neutral-200 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-400"
+            )}>
+              {data?.media?.gpu?.hasNVENC ? 'NVIDIA NVENC ACTIVE' : (data?.media?.gpu?.detected ? data?.media?.gpu?.name : 'CPU SOFTWARE')}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 text-neutral-600 dark:text-neutral-300 font-medium">
+            <span>Antrean: <strong>{data?.media?.queuedTranscodes || 0}</strong></span>
+            <span>Encoding Aktif: <strong>{data?.media?.activeTranscodes || 0}</strong></span>
+            <span>Live: <strong>{data?.media?.isStreamActive ? 'Aktif' : 'Off'}</strong></span>
+          </div>
+        </div>
+
+        {/* Action Buttons */}
+        <div className="flex gap-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 py-3 px-4 rounded-xl font-bold text-xs bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700 transition-colors"
+          >
+            Tutup (Esc)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onRunCleanup();
+            }}
+            className="flex-1 py-3 px-4 rounded-xl font-bold text-xs bg-brand-600 hover:bg-brand-500 text-white transition-colors flex items-center justify-center gap-2"
+          >
+            <Trash2 size={14} /> Bersihkan Cache Sekarang (2)
+          </button>
+        </div>
+      </motion.div>
+    </div>
+  );
+}
+
+function SystemCleanupModal({ data, onClose }: { data: any; onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <motion.div 
+        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+        className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+        onClick={onClose}
+      />
+      <motion.div 
+        initial={{ opacity: 0, scale: 0.95, y: 20 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.95, y: 20 }}
+        className="relative w-full max-w-lg glass border border-neutral-200 dark:border-neutral-800 rounded-[2.5rem] p-6 md:p-8 shadow-2xl max-h-[90vh] overflow-y-auto no-scrollbar"
+      >
+        <button onClick={onClose} className="absolute top-6 right-6 p-2 text-neutral-400 hover:text-neutral-900 dark:hover:text-white bg-neutral-100 dark:bg-neutral-800 rounded-full transition-colors">
+          <X size={20} />
+        </button>
+
+        <div className="flex items-center gap-4 mb-6">
+          <div className="w-14 h-14 bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-2xl flex items-center justify-center flex-shrink-0">
+            <Trash2 size={28} />
+          </div>
+          <div>
+            <h2 className="text-xl md:text-2xl font-black text-neutral-900 dark:text-white font-display">
+              Pembersihan Sistem Selesai
+            </h2>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400 font-medium">
+              Berkas sementara, log usang, dan cache memori telah dibersihkan aman.
+            </p>
+          </div>
+        </div>
+
+        {/* Space freed badge */}
+        <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 text-center mb-6">
+          <div className="text-2xl md:text-3xl font-black text-emerald-700 dark:text-emerald-400 font-display">
+            {data?.disk?.totalMegabytesFreed || '0.00 MB'}
+          </div>
+          <div className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400/80 uppercase tracking-wider mt-0.5">
+            Total Ruang Penyimpanan Dibebaskan
+          </div>
+        </div>
+
+        {/* Item Stats */}
+        <div className="grid grid-cols-2 gap-3 mb-6 text-left">
+          <div className="p-3.5 rounded-xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="text-[10px] font-black uppercase tracking-wider text-neutral-400">Temp Chunks</div>
+            <div className="text-base font-black text-neutral-900 dark:text-white mt-0.5">
+              {data?.disk?.chunksRemoved || 0} berkas
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="text-[10px] font-black uppercase tracking-wider text-neutral-400">Log FFmpeg</div>
+            <div className="text-base font-black text-neutral-900 dark:text-white mt-0.5">
+              {data?.disk?.logFilesRemoved || 0} berkas
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="text-[10px] font-black uppercase tracking-wider text-neutral-400">Watch Budgets</div>
+            <div className="text-base font-black text-neutral-900 dark:text-white mt-0.5">
+              {data?.memory?.watchSessionsPruned || 0} sesi
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800">
+            <div className="text-[10px] font-black uppercase tracking-wider text-neutral-400">Stale Progress</div>
+            <div className="text-base font-black text-neutral-900 dark:text-white mt-0.5">
+              {data?.memory?.staleProgressEntriesRemoved || 0} entri
+            </div>
+          </div>
+        </div>
+
+        {/* Action Details */}
+        {Array.isArray(data?.details) && data.details.length > 0 && (
+          <div className="mb-6">
+            <div className="text-[10px] font-black uppercase tracking-wider text-neutral-400 mb-2">Rincian Operasi:</div>
+            <div className="p-3 rounded-xl bg-neutral-100 dark:bg-neutral-900 text-[11px] font-mono text-neutral-600 dark:text-neutral-400 space-y-1 max-h-32 overflow-y-auto no-scrollbar">
+              {data.details.map((item: string, idx: number) => (
+                <div key={idx} className="truncate">• {item}</div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-full py-3.5 px-4 rounded-xl font-bold text-xs bg-brand-600 hover:bg-brand-500 text-white transition-colors"
+        >
+          Selesai (Esc)
+        </button>
+      </motion.div>
+    </div>
+  );
+}
+
+function LifecycleConfirmModal({
+  mode,
+  onConfirm,
+  onClose,
+  isBusy,
+}: {
+  mode: 'restart' | 'shutdown';
+  onConfirm: () => void;
+  onClose: () => void;
+  isBusy: boolean;
+}) {
+  const isRestart = mode === 'restart';
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <motion.div 
+        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+        className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+        onClick={onClose}
+      />
+      <motion.div 
+        initial={{ opacity: 0, scale: 0.95, y: 20 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.95, y: 20 }}
+        className="relative w-full max-w-md glass border border-neutral-200 dark:border-neutral-800 rounded-[2.5rem] p-6 md:p-8 shadow-2xl"
+      >
+        <button onClick={onClose} className="absolute top-6 right-6 p-2 text-neutral-400 hover:text-neutral-900 dark:hover:text-white bg-neutral-100 dark:bg-neutral-800 rounded-full transition-colors">
+          <X size={20} />
+        </button>
+
+        <div className="mb-6">
+          <div className={cn(
+            "w-14 h-14 rounded-2xl flex items-center justify-center mb-4",
+            isRestart ? "bg-cyan-50 dark:bg-cyan-500/10 text-cyan-600 dark:text-cyan-400" : "bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400"
+          )}>
+            {isRestart ? <RotateCcw size={28} /> : <Power size={28} />}
+          </div>
+          <h2 className="text-xl md:text-2xl font-black text-neutral-900 dark:text-white font-display mb-2">
+            {isRestart ? 'Konfirmasi Restart Server' : 'Konfirmasi Shutdown Aman'}
+          </h2>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400 font-medium leading-relaxed">
+            {isRestart
+              ? 'Server akan menutup koneksi aktif secara bertahap, melepas port, dan menyala kembali secara otomatis via script runner (Exit Code 42). Diperlukan waktu ~3–5 detik.'
+              : 'PERINGATAN: Layanan server akan dimatikan secara permanen (Exit Code 0). Seluruh koneksi RTMP, Socket.IO, dan antrean akan ditutup. Anda harus menyalakan ulang server secara manual dari terminal.'}
+          </p>
+        </div>
+
+        <div className="flex gap-3 pt-2">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onClose}
+            className="flex-1 py-3 px-4 rounded-xl font-bold text-xs bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700 transition-colors disabled:opacity-50"
+          >
+            Batal (Esc)
+          </button>
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onConfirm}
+            className={cn(
+              "flex-1 py-3 px-4 rounded-xl font-bold text-xs text-white transition-colors flex items-center justify-center gap-2 disabled:opacity-50",
+              isRestart ? "bg-cyan-600 hover:bg-cyan-500" : "bg-rose-600 hover:bg-rose-500"
+            )}
+          >
+            {isBusy ? <Loader2 size={14} className="animate-spin" /> : isRestart ? <RotateCcw size={14} /> : <Power size={14} />}
+            <span>{isRestart ? 'Ya, Restart' : 'Ya, Matikan'}</span>
+          </button>
+        </div>
+      </motion.div>
+    </div>
   );
 }

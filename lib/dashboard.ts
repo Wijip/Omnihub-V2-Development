@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { exec, spawn } from 'node:child_process';
+import { runSystemCheck, runSystemCleanup, performGracefulShutdown } from './systemControl';
 
 const isDashboardEnabled = process.env.ENABLE_DASHBOARD === '1' && process.env.RAW_LOGS !== '1';
 
@@ -39,7 +40,7 @@ if (isDashboardEnabled) {
       bg: 'blue',
       fg: 'white'
     },
-    content: ' [1] Maintenance Mode  [2] Bersihkan Temp  [3] Shutdown Aman  [4] Restart Server'
+    content: ' [1] Cek Sistem  [2] Bersihkan Temp  [3] Restart Server  [4] Shutdown Aman'
   });
 
   // Pastikan Log Box dikunci bagian bawahnya di atas actionBox (bottom: 3)
@@ -47,70 +48,56 @@ if (isDashboardEnabled) {
     logBox.position.bottom = 3;
   }
 
-  // Keypress Event Handlers
-  screen.key(['1'], () => {
-    (global as any).isMaintenance = !(global as any).isMaintenance;
-    const status = (global as any).isMaintenance ? 'AKTIF' : 'NON-AKTIF';
-    logBox.log(`[SYSTEM] Status Maintenance Mode: ${status}`);
+  // Keypress Event Handlers (Task 3.3 Penyelarasan Hotkey [1]–[4])
+  screen.key(['1'], async () => {
+    logBox.log('{cyan-fg}[SYSTEM] 🔍 Menjalankan Diagnosa Cek Sistem...{/cyan-fg}');
+    screen.render();
+    try {
+      const report = await runSystemCheck();
+      const overall = report.status === 'healthy' 
+        ? '{green-fg}HEALTHY{/green-fg}' 
+        : (report.status === 'warning' ? '{yellow-fg}WARNING{/yellow-fg}' : '{red-fg}DEGRADED{/red-fg}');
+      const dbStatus = report.database.connected ? '{green-fg}ONLINE{/green-fg}' : '{red-fg}OFFLINE{/red-fg}';
+      logBox.log(`[SYSTEM] Cek Sistem: Status [${overall}] | DB: [${dbStatus}] (${report.database.latencyMs}ms) | Heap: ${report.memoryAndCaches.heapUsedMb}MB | Temp Chunks: ${report.temporaryStorage.chunksCount} (${report.temporaryStorage.totalTempMb})`);
+    } catch (err: any) {
+      logBox.log(`{red-fg}[SYSTEM] Gagal Cek Sistem: ${err?.message || err}{/red-fg}`);
+    }
     screen.render();
   });
 
-  screen.key(['2'], () => {
-    logBox.log('[SYSTEM] Memulai pembersihan berkas temporary...');
-    logBox.log('[SYSTEM] Pembersihan berkas temporary selesai.');
+  screen.key(['2'], async () => {
+    logBox.log('{yellow-fg}[SYSTEM] 🧹 Memulai pembersihan berkas temporary & cache memori...{/yellow-fg}');
+    screen.render();
+    try {
+      const result = await runSystemCleanup({ dryRun: false });
+      logBox.log(`{green-fg}[SYSTEM] ✅ Pembersihan Selesai: ${result.disk.totalMegabytesFreed} dibebaskan.{/green-fg}`);
+      logBox.log(`[SYSTEM] Chunks: ${result.disk.chunksRemoved} | Logs: ${result.disk.logFilesRemoved} | Sessions Pruned: ${result.memory.watchSessionsPruned}`);
+    } catch (err: any) {
+      logBox.log(`{red-fg}[SYSTEM] Gagal membersihkan temp: ${err?.message || err}{/red-fg}`);
+    }
     screen.render();
   });
 
   screen.key(['3'], () => {
-    logBox.log('[SYSTEM] Memulai proses Shutdown Aman...');
-    screen.render();
-    if (typeof (global as any).gracefulShutdown === 'function') {
-      (global as any).gracefulShutdown();
-    } else {
-      process.exit(0);
-    }
-  });
-
-  // --- TOMBOL [4] RESTART SERVER (STAGE 1.10 CLEAN REBOOT) ---
-  screen.key(['4'], () => {
     logBox.log('{cyan-fg}[SYSTEM] 🔄 Memulai Ulang (Restart) Server OmniHub...{/cyan-fg}');
     screen.render();
-    
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
-        screen.destroy();
+        if (screen) screen.destroy();
       } catch (e) {}
+      await performGracefulShutdown({ mode: 'restart', reason: 'TUI Key [3] Restart pressed' });
+    }, 400);
+  });
 
-      const isWindows = process.platform === 'win32';
-      if (process.env.OMNIHUB_MANAGED_RESTART === '1') {
-        console.log('\n[SYSTEM] Sinyal reboot dikirim (Exit Code 42). Memulai ulang proses...');
-        process.exit(42);
-        return;
-      }
-
-      const batPath = path.resolve(process.cwd(), 'run_dev.bat');
-      if (isWindows && fs.existsSync(batPath)) {
-        console.log('\n[SYSTEM] Menjalankan kembali via run_dev.bat...');
-        const child = spawn('cmd.exe', ['/c', 'start', '""', 'run_dev.bat'], {
-          cwd: process.cwd(),
-          detached: true,
-          stdio: 'ignore'
-        });
-        child.unref();
-        process.exit(0);
-      } else {
-        console.log('\n[SYSTEM] Menjalankan kembali via npm run dev...');
-        const npmCmd = isWindows ? 'npm.cmd' : 'npm';
-        const child = spawn(npmCmd, ['run', 'dev'], {
-          cwd: process.cwd(),
-          detached: true,
-          stdio: 'inherit',
-          shell: isWindows
-        });
-        child.unref();
-        process.exit(0);
-      }
-    }, 500);
+  screen.key(['4'], () => {
+    logBox.log('{red-fg}[SYSTEM] 🛑 Memulai Shutdown Aman Server OmniHub...{/red-fg}');
+    screen.render();
+    setTimeout(async () => {
+      try {
+        if (screen) screen.destroy();
+      } catch (e) {}
+      await performGracefulShutdown({ mode: 'shutdown', reason: 'TUI Key [4] Shutdown pressed' });
+    }, 400);
   });
 
   // 2. GRAFIK CPU & RAM (Kiri Atas)

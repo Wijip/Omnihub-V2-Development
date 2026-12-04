@@ -156,7 +156,22 @@ export function createWatchSessionGuard() {
 
   return {
     claimIncrement,
-    clear: () => budgets.clear(),
+    clear: () => {
+      const count = budgets.size;
+      budgets.clear();
+      return count;
+    },
+    pruneStale: (maxAgeMs: number = SESSION_TTL_MS): number => {
+      const now = Date.now();
+      let pruned = 0;
+      for (const [key, entry] of budgets.entries()) {
+        if (now - entry.lastAtMs > maxAgeMs) {
+          budgets.delete(key);
+          pruned++;
+        }
+      }
+      return pruned;
+    },
     size: () => budgets.size,
   };
 }
@@ -165,4 +180,16 @@ const defaultWatchSessionGuard = createWatchSessionGuard();
 
 export function claimWatchSessionIncrement(input: ClaimWatchSessionInput): ClaimWatchSessionResult {
   return defaultWatchSessionGuard.claimIncrement(input);
+}
+
+export function pruneWatchSessionBudgets(maxAgeMs?: number): number {
+  return defaultWatchSessionGuard.pruneStale(maxAgeMs);
+}
+
+export function clearWatchSessionBudgets(): number {
+  return defaultWatchSessionGuard.clear();
+}
+
+export function getWatchSessionBudgetCount(): number {
+  return defaultWatchSessionGuard.size();
 }

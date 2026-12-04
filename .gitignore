@@ -38,3 +38,7 @@ processed/**/*.ts
 !vite.config.ts
 !src/**/*.ts
 !lib/**/*.ts
+
+# Local development plan & token usage (excluded from GitHub)
+rencana_pengembangan.md
+token_use.md

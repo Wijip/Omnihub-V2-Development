@@ -9,7 +9,7 @@ export const createConnectionPool = () => {
   const user = process.env.DB_USER || 'root';
   const password = process.env.DB_PASSWORD || 'B3lpasshooter1004.';
   const database = process.env.DB_NAME || 'omnihub_reporting';
-  if (pool) pool.end().catch(() => {});
+  if (pool) pool.end().catch(() => { });
   pool = mysql.createPool({ host, user, password, database, enableKeepAlive: true, keepAliveInitialDelay: 10000, waitForConnections: true, connectionLimit: 50, queueLimit: 0, multipleStatements: true });
 };
 
@@ -82,7 +82,11 @@ export const initDB = async () => {
         "ADD COLUMN thumbnail VARCHAR(255)",
         "ADD COLUMN views INT DEFAULT 0",
         "ADD COLUMN watch_time INT DEFAULT 0",
-        "ADD COLUMN teacher_note TEXT NULL"
+        "ADD COLUMN teacher_note TEXT NULL",
+        "ADD COLUMN class_type VARCHAR(50) DEFAULT 'normal'",
+        "ADD COLUMN student_age VARCHAR(50) NULL",
+        "ADD COLUMN material VARCHAR(255) NULL",
+        "ADD COLUMN session_number VARCHAR(50) NULL"
       ];
       for (const col of columnsToAdd) {
         try {
@@ -116,6 +120,29 @@ export const initDB = async () => {
 export const executeWithRetry = async (method: 'execute' | 'query', queryStr: string, params: any[] = []): Promise<any> => {
   if (!pool) throw new Error("MySQL Pool is not ready.");
   return await (pool as any)[method](queryStr, params);
+};
+
+export const closeDB = async (): Promise<void> => {
+  if (pool) {
+    const activePool = pool;
+    pool = null;
+    isInitialized = false;
+    try {
+      await activePool.end();
+      console.log('[DATABASE] MySQL Connection Pool closed cleanly.');
+    } catch (err: any) {
+      console.warn('[DATABASE] Warning during MySQL pool closure:', err.message);
+    }
+  }
+};
+
+export const getPoolStatus = () => {
+  return {
+    isReady: pool !== null && isInitialized,
+    hasPool: pool !== null,
+    connectionLimit: 50,
+    databaseName: process.env.DB_NAME || 'omnihub_reporting',
+  };
 };
 
 const db = {

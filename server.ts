@@ -27,6 +27,25 @@ import { Server } from 'socket.io';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import {
+  ALLOWED_RESOLUTION_KEYS,
+  RESOLUTION_PROFILES,
+  type ResolutionKey,
+  type EncodingSettings,
+  loadUnifiedEncodingSettings,
+  syncEncodingAndConfigFiles,
+  getActiveResolutionsMap,
+  validateResolutionsInput,
+  applyResolutionsUpdate,
+  selectTargetResolutions,
+  getTargetDimensions,
+  buildMasterHlsPlaylist,
+  parseResolutionHeight,
+  isValidResolutionKey,
+} from './lib/encodingConfig';
+import { getDatabaseHealth, formatDbBytes } from './lib/databaseHealth';
+import { getStorageHealth, invalidateStorageCache } from './lib/storageMonitor';
+import { formatStorageSize } from './src/lib/utils';
 
 // --- SYSTEM RESOURCE TELEMETRY HELPERS ---
 function getCpuSnapshot() {
@@ -72,6 +91,13 @@ const __dirname = path.dirname(__filename);
 import NodeMediaServer from 'node-media-server';
 import { initDashboard, logBox } from './lib/dashboard';
 import { WATCH_TIME_ENGINE, validateHeartbeatPayload, claimWatchSessionIncrement } from './lib/watchTimeGuard';
+import {
+  registerSystemControlContext,
+  runSystemCheck,
+  runSystemCleanup,
+  performGracefulShutdown,
+  registerSignalHandlers
+} from './lib/systemControl';
 
 const SERVER_STARTED_AT = new Date().toISOString();
 
@@ -215,31 +241,11 @@ const JWT_SECRET = process.env.JWT_SECRET || 'OmniHub_Super_Secret_Key_2026_!@#_
 const hasNVENC = true;
 
 // ============================================================================
-// 1.5 KONFIGURASI MULTI-RESOLUTION TRANCODING (ADMIN MANAGED)
+// 1.5 KONFIGURASI MULTI-RESOLUTION TRANCODING (ADMIN MANAGED & UNIFIED)
 // ============================================================================
 const ENCODING_SETTINGS_FILE = path.join(process.cwd(), 'encoding-settings.json');
-let encodingSettings: any = {
-  maxUploadSizeGB: 5,
-  "144p": { active: false, width: 256, height: 144, videoBitrate: "300k", audioBitrate: "64k" },
-  "240p": { active: false, width: 426, height: 240, videoBitrate: "600k", audioBitrate: "64k" },
-  "360p": { active: true, width: 640, height: 360, videoBitrate: "1000k", audioBitrate: "96k" },
-  "480p": { active: true, width: 854, height: 480, videoBitrate: "1500k", audioBitrate: "128k" },
-  "720p": { active: true, width: 1280, height: 720, videoBitrate: "4000k", audioBitrate: "128k" },
-  "1080p": { active: true, width: 1920, height: 1080, videoBitrate: "8000k", audioBitrate: "192k" }
-};
-
-if (fs.existsSync(ENCODING_SETTINGS_FILE)) {
-  try {
-    encodingSettings = JSON.parse(fs.readFileSync(ENCODING_SETTINGS_FILE, 'utf-8'));
-    if (encodingSettings.maxUploadSizeGB === undefined) {
-      encodingSettings.maxUploadSizeGB = 5;
-    }
-  } catch (e) {
-    console.error('[SYSTEM] Failed to parse encoding-settings.json, using defaults.');
-  }
-} else {
-  fs.writeFileSync(ENCODING_SETTINGS_FILE, JSON.stringify(encodingSettings, null, 2));
-}
+const CONFIG_PATH = path.join(process.cwd(), 'omnihub.config.json');
+let encodingSettings: EncodingSettings = loadUnifiedEncodingSettings(ENCODING_SETTINGS_FILE, CONFIG_PATH);
 
 const DISABLED_USERS_FILE = path.join(process.cwd(), 'disabled-users.json');
 let disabledUsers: number[] = [];
@@ -257,7 +263,7 @@ if (fs.existsSync(DISABLED_USERS_FILE)) {
 // ============================================================================
 // 2. INISIALISASI SERVER & ANTREAN FIFO
 // ============================================================================
-const app = express();
+export const app = express();
 
 // --- NON-INVASIVE SYSTEM STABILITY NETWORK ENGINE (TAHAP 55.3) ---
 let totalBytesRx = 0;
@@ -317,40 +323,6 @@ setInterval(() => {
   (global as any).totalBytesRx = totalBytesRx;
   (global as any).totalBytesTx = totalBytesTx;
 }, 1000);
-
-// --- INJEKSI OMNIHUB CONFIG (TAHAP 22) ---
-// Menggunakan process.cwd() sebagai pengganti __dirname di ekosistem ES Module
-const CONFIG_PATH = path.join(process.cwd(), 'omnihub.config.json');
-
-// Auto-generate file jika belum ada
-if (!fs.existsSync(CONFIG_PATH)) {
-  const defaultConfig = {
-    resolutions: { "144p": false, "240p": false, "360p": true, "480p": true, "720p": true, "1080p": true }
-  };
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(defaultConfig, null, 2));
-}
-
-// Endpoint GET konfigurasi
-app.get('/api/admin/config', (req, res) => {
-  try {
-    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
-    res.json(config);
-  } catch (error) {
-    res.status(500).json({ error: true, message: 'Gagal membaca konfigurasi' });
-  }
-});
-
-// Endpoint POST konfigurasi
-app.post('/api/admin/config', (req, res) => {
-  try {
-    const { resolutions } = req.body;
-    const config = { resolutions };
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
-    res.json({ success: true, message: 'Konfigurasi resolusi diperbarui' });
-  } catch (error) {
-    res.status(500).json({ error: true, message: 'Gagal menyimpan konfigurasi' });
-  }
-});
 
 // Endpoint GET profil arsitektur & kapabilitas GPU (Ampere vs Maxwell / GTX 900 series)
 app.get('/api/admin/gpu-profile', (req, res) => {
@@ -449,6 +421,10 @@ interface TranscodeJob {
   originalFilename: string;
   uploadId?: string;
   isObfuscated?: boolean;
+  startedAt?: number;
+  lastProgressAt?: number;
+  progress?: number;
+  ffmpegCommand?: any;
 }
 
 // Konfigurasi Antrean Cerdas:
@@ -457,9 +433,10 @@ interface TranscodeJob {
 const MAX_GLOBAL_CONCURRENT_TRANSCODES = 2;
 const MAX_PER_USER_CONCURRENT_TRANSCODES = 1;
 
-const transcodeQueue: TranscodeJob[] = [];
-const activeTranscodingJobs = new Map<number, TranscodeJob>(); // videoId -> TranscodeJob
+export const transcodeQueue: TranscodeJob[] = [];
+export const activeTranscodingJobs = new Map<number, TranscodeJob>(); // videoId -> TranscodeJob
 const activeUsersTranscoding = new Map<number, number>(); // userId -> count of active jobs
+const activeServerTimers: NodeJS.Timeout[] = [];
 
 const isVideoActiveOrQueued = (videoId: number): boolean => {
   return activeTranscodingJobs.has(videoId) || transcodeQueue.some(job => job.videoId === videoId);
@@ -489,7 +466,12 @@ const dispatchNextTranscodeJobs = () => {
     // Ambil job yang lolos syarat fair-share
     const [job] = transcodeQueue.splice(eligibleIndex, 1);
 
-    // Daftarkan sebagai job aktif
+    // Daftarkan sebagai job aktif dengan timestamp & progres awal (Fase 5.3)
+    const now = Date.now();
+    job.startedAt = now;
+    job.lastProgressAt = now;
+    job.progress = 0;
+
     activeTranscodingJobs.set(job.videoId, job);
     activeUsersTranscoding.set(job.userId, getActiveUserTranscodeCount(job.userId) + 1);
     currentTranscodingVideoId = job.videoId;
@@ -522,6 +504,41 @@ const dispatchNextTranscodeJobs = () => {
   }
 };
 
+// --- QUEUE WATCHDOG (FASE 5.3) ---
+const TRANSCODE_STALL_TIMEOUT_MS = 5 * 60 * 1000; // 5 menit tanpa progres update
+
+export function checkQueueWatchdog() {
+  const now = Date.now();
+  for (const [vidId, job] of activeTranscodingJobs.entries()) {
+    const lastActive = job.lastProgressAt || job.startedAt || now;
+    if (now - lastActive > TRANSCODE_STALL_TIMEOUT_MS) {
+      console.warn(`[QUEUE WATCHDOG] ⚠️ Transcoding job Video ID ${vidId} (${job.originalFilename}) macet (> 5 menit tanpa progres). Menghentikan worker...`);
+      if (job.ffmpegCommand && typeof job.ffmpegCommand.kill === 'function') {
+        try {
+          job.ffmpegCommand.kill('SIGKILL');
+        } catch { }
+      }
+      activeTranscodingJobs.delete(vidId);
+      const currentCount = getActiveUserTranscodeCount(job.userId);
+      if (currentCount <= 1) {
+        activeUsersTranscoding.delete(job.userId);
+      } else {
+        activeUsersTranscoding.set(job.userId, currentCount - 1);
+      }
+      db.query("UPDATE Videos SET status = 'failed' WHERE id = ?", [vidId]).catch(console.error);
+      encodingProgressMap.delete(String(vidId));
+      if (job.uploadId) encodingProgressMap.delete(String(job.uploadId));
+      io.emit(`video-progress-${vidId}`, { status: 'failed', progress: 0, error: 'Transcoding timeout (stalled)' });
+      dispatchNextTranscodeJobs();
+    }
+  }
+}
+
+// Jalankan watchdog setiap 60 detik (unref agar tidak menahan proses test/exit)
+const watchdogInterval = setInterval(checkQueueWatchdog, 60000);
+watchdogInterval.unref();
+activeServerTimers.push(watchdogInterval);
+
 const queueTranscodeJob = (job: TranscodeJob) => {
   if (isVideoActiveOrQueued(job.videoId)) {
     console.log(`[FAIR-SHARE SCHEDULER] VideoID ${job.videoId} sudah ada di antrean atau sedang aktif.`);
@@ -549,24 +566,15 @@ app.use((req, res, next) => {
 // ------------------------------------------------
 
 const gracefulShutdown = () => {
-  console.log('[SHUTDOWN] Memeriksa aktivitas background pipeline...');
-
-  // Membaca counter antrean aktif dari sistem (jika ada variabel global tracking antreanmu, sesuaikan di sini)
-  const activeTasks = (global as any).activeTasksCount || 0;
-
-  if (activeTasks > 0) {
-    console.log(`[SHUTDOWN] Penundaan terdeteksi: ${activeTasks} video masih dalam antrean encoding. Menunggu selesai...`);
-    (global as any).isShuttingDown = true;
-  } else {
-    console.log('[SHUTDOWN] Kondisi aman terpenuhi. Tidak ada encoding berjalan. Mematikan server...');
-    setTimeout(() => {
-      process.exit(0);
-    }, 1000);
-  }
+  performGracefulShutdown({ mode: 'shutdown', reason: 'Manual or legacy shutdown call' }).catch(() => {
+    process.exit(0);
+  });
 };
 
-// Daftarkan ke dalam global scope agar bisa dijangkau oleh komponen dashboard CLI
+// Daftarkan ke dalam global scope agar bisa dijangkau oleh komponen dashboard CLI & TUI
 (global as any).gracefulShutdown = gracefulShutdown;
+(global as any).performGracefulShutdown = performGracefulShutdown;
+registerSignalHandlers();
 
 // --- DATABASE AUTO-INITIALIZATION (SELF-HEALING) ---
 async function initializeDatabase(retryCount = 0) {
@@ -659,7 +667,9 @@ async function initializeDatabase(retryCount = 0) {
 }
 
 // Eksekusi fungsi dengan jeda awal (memberi waktu db.ts untuk booting)
-setTimeout(() => initializeDatabase(), 1000);
+if (process.env.NODE_ENV !== 'test' && !process.argv.some(a => a.includes('test'))) {
+  setTimeout(() => initializeDatabase(), 1000);
+}
 // ---------------------------------------------------
 
 function streamFileToResponse(req: any, res: any, filePath: string, fileName: string, isOmni: boolean) {
@@ -960,18 +970,36 @@ async function generateGeminiAutoReportAsync(videoId: number, candidateVideoPath
     }
 
     const [videoMetaRows]: any = await db.query(
-      'SELECT title, description, student_name, program_id, meeting_number, session_date, teacher_note FROM Videos WHERE id = ?',
+      'SELECT title, description, student_name, program_id, meeting_number, session_date, teacher_note, class_type, student_age, material FROM Videos WHERE id = ?',
       [videoId]
     );
 
     if (!videoMetaRows || videoMetaRows.length === 0) return;
     const meta = videoMetaRows[0];
+    const isPresentasi = (meta.class_type || '').toLowerCase() === 'presentasi';
+    if (isPresentasi) {
+      console.log(`[GEMINI] VideoID: ${videoId} adalah sesi PRESENTASI. Melewati pembuatan laporan AI Gemini (0 Token).`);
+      if (isTempFile && candidateVideoPath && fs.existsSync(candidateVideoPath)) {
+        try { fs.unlinkSync(candidateVideoPath); } catch (e) { /* ignore */ }
+      }
+      return;
+    }
+    const isTrial = (meta.class_type || 'normal').toLowerCase() === 'trial' ||
+      Boolean(meta.student_age && meta.student_age.trim()) ||
+      (meta.description && /trial report/i.test(meta.description)) ||
+      (meta.title && /\btrial\b/i.test(meta.title));
     const studentName = meta.student_name || meta.title || 'Siswa';
+    const studentAge = meta.student_age ? meta.student_age.trim() : '';
+    const metaMaterial = meta.material ? meta.material.trim() : '';
     const programId = meta.program_id;
     const sessionDateStr = meta.session_date
       ? new Date(meta.session_date).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
       : new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
     const teacherNote = meta.teacher_note ? meta.teacher_note.trim() : '';
+
+    if (isTrial && (meta.class_type || '').toLowerCase() !== 'trial') {
+      await db.execute("UPDATE Videos SET class_type = 'trial' WHERE id = ?", [videoId]).catch(() => { });
+    }
 
     if (!programId) {
       console.log(`[GEMINI] VideoID: ${videoId} tidak memiliki program_id. Melewati auto-report.`);
@@ -983,19 +1011,96 @@ async function generateGeminiAutoReportAsync(videoId: number, candidateVideoPath
       return;
     }
 
-    console.log(`[GEMINI] Memulai analisis multimodal background untuk VideoID: ${videoId} (File: ${candidateVideoPath})...`);
+    console.log(`[GEMINI] Memulai analisis multimodal background untuk VideoID: ${videoId} (Jenis: ${isTrial ? 'TRIAL' : 'NORMAL'}, File: ${candidateVideoPath})...`);
 
     // 1. Ambil Nama Program
     const [progRows]: any = await db.query('SELECT program_name FROM Programs WHERE id = ?', [programId]);
     const programName = progRows.length > 0 ? progRows[0].program_name : 'Koding Akademi';
 
-    // 2. Hitung/Validasi Nomor Pertemuan Otomatis
-    const meetingCalc = await calculateNextMeeting(studentName, programId, meta.session_date);
-    const validMeetingNumber = meta.meeting_number || meetingCalc.recommendedMeeting;
+    // 2. Hitung/Validasi Nomor Pertemuan Otomatis (hanya jika kelas normal)
+    let validMeetingNumber = meta.meeting_number;
+    if (!isTrial) {
+      const meetingCalc = await calculateNextMeeting(studentName, programId, meta.session_date);
+      validMeetingNumber = meta.meeting_number || meetingCalc.recommendedMeeting;
+    }
 
-    const promptText = `Kamu adalah Asisten Pengajar & Pembuat Laporan Pembelajaran Otomatis untuk Koding Akademi di OmniHub.
+    let promptText = '';
+    if (isTrial) {
+      promptText = `Kamu adalah Asisten Pengajar & Pembuat Laporan Pembelajaran Otomatis untuk Koding Akademi di OmniHub.
+Tugasmu adalah menganalisis berkas video sesi TRIAL (kelas percobaan) dan menghasilkan laporan hasil trial (TRIAL REPORT).
+
+INFORMASI SISWA & KELAS TRIAL:
+- Tanggal Sesi: ${sessionDateStr}
+- Nama Siswa: ${studentName}
+- Umur Siswa: ${studentAge || '-'}
+- Program: ${programName}
+${metaMaterial ? `- Materi (ditentukan pengajar): "${metaMaterial}"\n` : ''}${teacherNote ? `- Catatan Khusus Pengajar: "${teacherNote}"\n` : ''}
+
+CONTOH STANDAR LAPORAN TRIAL RESMI KODING AKADEMI:
+---
+Contoh 1
+TRIAL REPORT
+Tanggal : 24 November 2026
+Nama : Abdul Barr
+Umur : 8 Tahun
+Program : Robotics Explorer 1.0
+
+Pembelajaran hari ini : 
+Hari ini Abdul mengikuti sesi trial kelas Robotics Explorer 1.0, Abdul memulai dengan mempelajari fungsi dari smarthub, motor, dan sensor-sensor yang ada pada set. Setelah itu Abdul mulai membuat 2 build yang pertama adalah Milo dan build yang kedua adalah Pulling. Abdul dapat dengan baik dalam mencari part dan menyusun part yang benar sesuai dengan instruksi materi, Abdul juga telah mempelajari beberapa fungsi dari code yang digunakan pada setiap build.
+
+Notes : Abdul dapat mengambil kelas Robotics Explorer 1.0, kami tunggu ya Abdul bergabung bersama Koding Akademi🤗.
+---
+Contoh 2
+TRIAL REPORT
+Tanggal : 28 September 2026
+Nama : Hans
+Umur : 11 Tahun
+Program : Game Programming for Beginner
+
+Pembelajaran hari ini : 
+Hari ini Hans mengikuti sesi trial dimulai dengan mengerjakan materi Catching Apple pada platform Scratch, dikarenakan Hans telah mempelajari scratch disekolah maka Hans dapat dengan cepat dalam menyelesaikan project dan Hans juga telah memahami fungsi-fungsi dari setiap codeblok yang digunakan. Setelah itu Hans melanjutkan ke membuat project Campfire pada platform Roblox Studio, pada platform ini Hans telah berhasil membuat model api unggun dan model tenda, setelah itu Hans menambahkan desain model kasur dan juga kursi agar terlihat lebih menarik. Hans juga telah dengan baik menambahkan material, color, dan juga effect pada setiap part yang digunakan
+
+Notes : Hans dapat mengambil kelas Game Programming for Beginner - Roblox, kami tunggu ya Hans bergabung bersama Koding Akademi🤗.
+---
+Contoh 3
+TRIAL REPORT
+Tanggal: 14 November 2026
+Nama: Hamda
+Umur: 6 tahun
+Program: Scratch Junior
+
+Pembelajaran hari ini: Hari ini Hamda mengikuti kelas trial Scratch Junior. Hamda mempelajari dasar pemrograman visual berbasis blok untuk merancang animasi interaktif. Hamda berhasil menambahkan sprite karakter dan latar suasana (background), menyusun blok perintah pergerakan (maju, melompat, dan berputar), serta menggunakan trigger blok bendera hijau untuk menjalankan animasi karakter secara otomatis.Hamda membuat Animasi kota yang berisi Beberapa mobil dan Dibawah laut yang berisi Sprite ikan yang dapat berenang, Hamda jga belajar tentang membuat sprite dengan membuat sprite kucing, Hamda juga Cepat beradaptasi pada aplikasi scratch junior sehingga dapat membuat banyak project dengan Mandiri.
+
+Kesimpulan:
+Hamda bisa mengikuti, instruksi dan dapat menyelesaikan challenge yang diberikan dengan baik. Hamda dapat bergabung di kelas Scratch Junior. Kami tunggu untuk bergabung bersama Koding Akademi
+---
+
+FORMAT OUTPUT LAPORAN TRIAL YANG WAJIB DIHASILKAN (Gunakan markdown code block text persis seperti ini):
+\`\`\`text
+*TRIAL REPORT*
+Tanggal: ${sessionDateStr}
+Nama: ${studentName}
+Umur: ${studentAge || '-'}
+Program: ${programName}
+${metaMaterial ? `Materi: ${metaMaterial}\n` : ''}Pembelajaran hari ini: [Tuliskan 2-4 kalimat mendalam dan detail seperti pada contoh di atas tentang aktivitas siswa dalam sesi trial ini, platform/software yang dipelajari misal Scratch, Roblox, Lego Robotics dll, materi/proyek yang dibuat, pemahaman instruksi, dan challenge yang berhasil diselesaikan]
+Kesimpulan:
+${studentName} bisa mengikuti, instruksi dan dapat menyelesaikan challenge yang diberikan dengan baik. ${studentName} dapat bergabung di kelas ${programName}. Kami tunggu untuk bergabung bersama Koding Akademi
+\`\`\`
+
+ATURAN KETAT DAN LARANGAN (NEGATIVE CONSTRAINTS):
+1. INI ADALAH SESI TRIAL! FORMAT LAPORAN HARUS BERUPA TRIAL REPORT, BUKAN WEEKLY REPORT!
+2. DILARANG KERAS menggunakan judul "*WEEKLY REPORT*". Format judul WAJIB "*TRIAL REPORT*".
+3. DILARANG mencantumkan baris "Pertemuan :" atau nomor pertemuan reguler.
+4. DILARANG menggunakan catatan bertuliskan "Note :Good Job...".
+5. Bagian "Kesimpulan:" WAJIB berisi kalimat berikut secara persis:
+"${studentName} bisa mengikuti, instruksi dan dapat menyelesaikan challenge yang diberikan dengan baik. ${studentName} dapat bergabung di kelas ${programName}. Kami tunggu untuk bergabung bersama Koding Akademi"
+${metaMaterial ? `6. Pengajar telah menetapkan materi pembelajaran: "${metaMaterial}". Pastikan materi ini dicantumkan dan dicerminkan dalam laporan.` : ''}
+${teacherNote ? `7. Catatan observasi khusus dari pengajar: "${teacherNote}". Selaraskan catatan pengajar ini ke dalam bagian "Pembelajaran hari ini" secara alami.` : ''}
+8. TAMPILKAN HANYA BLOK KODE KELUARAN TANPA TEKS PENGANTAR LAIN.`;
+    } else {
+      promptText = `Kamu adalah Asisten Pengajar & Pembuat Laporan Pembelajaran Otomatis untuk Koding Akademi di OmniHub.
 Tugasmu adalah menganalisis berkas video pembelajaran yang diberikan dan mengekstrak materi serta ringkasan pembelajaran hari ini.
-${teacherNote ? `\nCATATAN KHUSUS DARI PENGAJAR:\n"${teacherNote}"\n` : ''}
+${metaMaterial ? `\nPENGAJAR TELAH MEMASUKKAN MATERI: "${metaMaterial}"\n` : ''}${teacherNote ? `\nCATATAN KHUSUS DARI PENGAJAR:\n"${teacherNote}"\n` : ''}
 Keluaran WAJIB berupa blok kode (markdown code block) dengan format persis seperti ini:
 
 \`\`\`text
@@ -1005,17 +1110,18 @@ Tanggal: ${sessionDateStr}
 Nama: ${studentName}
 Pertemuan : ${validMeetingNumber}
 Program : ${programName}
-Materi: [Tuliskan ringkasan singkat materi teknis yang dipelajari di video]
+Materi: ${metaMaterial || '[Tuliskan ringkasan singkat materi teknis yang dipelajari di video]'}
 Pembelajaran hari ini : [Tuliskan 2-4 kalimat detail aktivitas siswa, perangkat/kode yang dibuat, serta kendala/troubleshooting yang berhasil diselesaikan]
 
 Note :Good Job ${studentName}, [Tuliskan kata-kata apresiasi/penyemangat yang relevan dengan pembelajaran siswa${teacherNote ? ` dan leburkan catatan khusus dari pengajar berikut: "${teacherNote}"` : ''}]
 \`\`\`
 
 Aturan Penulisan:
-1. "Materi" berupa ringkasan topik teknis yang dibahas dalam video.
+1. ${metaMaterial ? `Bagian "Materi:" WAJIB menggunakan teks materi yang ditentukan oleh pengajar persis berikut: "${metaMaterial}".` : '"Materi" berupa ringkasan topik teknis yang dibahas dalam video.'}
 2. "Pembelajaran hari ini" menceritakan aktivitas siswa dalam video secara profesional dan ramah.
 3. "Note" wajib diawali dengan "Good Job ${studentName},". ${teacherNote ? `Pengajar memberikan catatan observasi khusus: "${teacherNote}". Gabungkan dan leburkan catatan pengajar ini secara alami, positif, dan memotivasi ke dalam bagian Note.` : 'Tuliskan kata-kata penyemangat dan evaluasi positif yang relevan.'}
 4. TAMPILKAN HANYA BLOK KODE KELUARAN TANPA TEKS PENGANTAR LAIN.`;
+    }
 
     const modelName = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
     const fileSize = fs.statSync(candidateVideoPath).size;
@@ -1123,17 +1229,19 @@ Aturan Penulisan:
       // Update Deskripsi Video dengan Laporan Gemini
       await db.execute('UPDATE Videos SET description = ? WHERE id = ?', [generatedReport, videoId]);
 
-      // Update/Upsert StudentProgress
-      const sqlUpsert = `
-        INSERT INTO StudentProgress (student_name, program_id, last_meeting_number, last_session_date)
-        VALUES (?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE 
-          last_meeting_number = VALUES(last_meeting_number),
-          last_session_date = VALUES(last_session_date)
-      `;
-      const dbDate = meta.session_date ? new Date(meta.session_date).toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
-      await db.execute(sqlUpsert, [studentName.trim(), programId, validMeetingNumber, dbDate]);
-      console.log(`[GEMINI SUCCESS] Weekly Report berhasil digenerate dan dikaitkan ke VideoID: ${videoId}`);
+      // Update/Upsert StudentProgress hanya untuk kelas normal (Trial tidak menambah hitungan pertemuan reguler)
+      if (!isTrial) {
+        const sqlUpsert = `
+          INSERT INTO StudentProgress (student_name, program_id, last_meeting_number, last_session_date)
+          VALUES (?, ?, ?, ?)
+          ON DUPLICATE KEY UPDATE 
+            last_meeting_number = VALUES(last_meeting_number),
+            last_session_date = VALUES(last_session_date)
+        `;
+        const dbDate = meta.session_date ? new Date(meta.session_date).toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
+        await db.execute(sqlUpsert, [studentName.trim(), programId, validMeetingNumber, dbDate]);
+      }
+      console.log(`[GEMINI SUCCESS] ${isTrial ? 'Trial Report' : 'Weekly Report'} berhasil digenerate dan dikaitkan ke VideoID: ${videoId}`);
 
       // Emit event agar UI VideoDetail yang sedang terbuka langsung memperbarui deskripsi!
       io.emit('video-progress-' + videoId, { status: 'ready', description: generatedReport });
@@ -1347,35 +1455,15 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
       console.log(`[SYSTEM] Effective orientation: ${effectiveWidth}x${effectiveHeight} (${isVertical ? 'PORTRAIT' : 'LANDSCAPE'})`);
 
       // Phase 1 (Efficiency Pass) & Phase 2 (Quality Pass) Hybrid Transcoding
-      let activeResolutions = Object.entries(encodingSettings).filter(([_, config]: any) => config.active);
-
-      // --- INJEKSI FILTER RESOLUSI DINAMIS ---
-      try {
-        const currentConfig = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8')).resolutions;
-        activeResolutions = activeResolutions.filter(([resName, _]: any) => {
-          return currentConfig[resName] === true;
-        });
-      } catch (err) {
-        console.error('[SYSTEM] Gagal membaca konfigurasi resolusi dinamis', err);
-      }
-      // ---------------------------------------
-
-      // Adaptive input mechanism: skip generating output resolutions higher than source short dimension
-      const sourceMinDim = Math.min(effectiveWidth, effectiveHeight);
-      if (sourceMinDim > 0) {
-        activeResolutions = activeResolutions.filter(([_, config]: any) => config.height <= sourceMinDim + 16);
-        if (activeResolutions.length === 0) {
-          const smallest = Object.entries(encodingSettings).filter(([_, config]: any) => config.active).sort((a: any, b: any) => a[1].height - b[1].height)[0];
-          if (smallest) activeResolutions.push(smallest);
-        }
-      }
+      // Menggunakan sumber konfigurasi terpadu & guard anti-upscale (144p s.d. 2K/1440p)
+      const activeResolutions = selectTargetResolutions(encodingSettings, effectiveWidth, effectiveHeight);
 
       if (activeResolutions.length === 0) {
         throw new Error('No active resolutions were processed - check admin configuration');
       }
 
-      const phase1Resolutions = activeResolutions.filter(([_, config]: any) => config.height <= 480);
-      const phase2Resolutions = activeResolutions.filter(([_, config]: any) => config.height > 480);
+      const phase1Resolutions = activeResolutions.filter(([, config]) => config.height <= 480);
+      const phase2Resolutions = activeResolutions.filter(([, config]) => config.height > 480);
 
       const totalWeight = (phase1Resolutions.length > 0 ? 40 : 0) + (phase2Resolutions.length > 0 ? 60 : 0);
       let currentProgressBase = 0;
@@ -1384,37 +1472,18 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
         if (resolutions.length === 0) return;
         console.log(`[SYSTEM] Starting ${passName} for VideoID: ${videoId} with resolutions:`, resolutions.map(r => r[0]).join(', '));
 
-        // --- ADAPTIVE RESOLUTION COMPRESSION MATRIX (TAHAP 55.4) ---
-        interface ResolutionProfile {
-          name: string;
-          width: number;
-          height: number;
-          bitrate: string;      // Target Bitrate (e.g. '2500k')
-          maxrate: string;      // Peak Bitrate (e.g. '3500k')
-          bufsize: string;      // Buffer Size (e.g. '5000k')
-          cq: number;           // Constant Quality Factor NVENC (26 - 32)
-        }
+        // --- ADAPTIVE RESOLUTION COMPRESSION MATRIX (144p s.d. 2K / 1440p) ---
+        const getTargetBox = (profile: (typeof RESOLUTION_PROFILES)[ResolutionKey]) =>
+          getTargetDimensions(profile, isVertical);
 
-        const RESOLUTION_PROFILES: Record<string, ResolutionProfile> = {
-          '1080p': { name: '1080p', width: 1920, height: 1080, bitrate: '2500k', maxrate: '3500k', bufsize: '5000k', cq: 26 },
-          '720p': { name: '720p', width: 1280, height: 720, bitrate: '1200k', maxrate: '1800k', bufsize: '2500k', cq: 28 },
-          '480p': { name: '480p', width: 854, height: 480, bitrate: '600k', maxrate: '900k', bufsize: '1200k', cq: 30 },
-          '360p': { name: '360p', width: 640, height: 360, bitrate: '350k', maxrate: '500k', bufsize: '700k', cq: 32 }
-        };
-
-        const getTargetBox = (profile: ResolutionProfile) => ({
-          targetW: isVertical ? profile.height : profile.width,
-          targetH: isVertical ? profile.width : profile.height,
-        });
-
-        const buildSoftwareScaleFilter = (profile: ResolutionProfile) => {
+        const buildSoftwareScaleFilter = (profile: (typeof RESOLUTION_PROFILES)[ResolutionKey]) => {
           const { targetW, targetH } = getTargetBox(profile);
           return `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`;
         };
 
         // --- TAHAP 67.0: ASPECT RATIO SAFEGUARD ---
         const buildPureGPUVRAMArgs = (inputPath: string, outputPath: string, targetResName: string) => {
-          const profile = RESOLUTION_PROFILES[targetResName] || RESOLUTION_PROFILES['720p'];
+          const profile = RESOLUTION_PROFILES[targetResName as ResolutionKey] || RESOLUTION_PROFILES['720p'];
           const { targetW, targetH } = getTargetBox(profile);
           const scaleFilter = `scale_cuda=${targetW}:${targetH}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`;
 
@@ -1450,7 +1519,7 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
 
           args.push(
             '-c:a', 'aac',
-            '-b:a', profile.height <= 480 ? '96k' : '128k', // Dynamic Audio Bitrate
+            '-b:a', profile.audioBitrate, // Dynamic Audio Bitrate per tier (64k - 192k)
             '-ac', '2',
             '-y', outputPath
           );
@@ -1461,7 +1530,7 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
         // --- TIER 2: ROBUST NVENC GPU ENGINE (SOFTWARE DECODE + NVENC HARDWARE ENCODE) ---
         // Penyelamat untuk Zoom, WebRTC, High 4:4:4, variable framerate, atau resolusi non-standar
         const buildRobustNVENCArgs = (inputPath: string, outputPath: string, targetResName: string) => {
-          const profile = RESOLUTION_PROFILES[targetResName] || RESOLUTION_PROFILES['720p'];
+          const profile = RESOLUTION_PROFILES[targetResName as ResolutionKey] || RESOLUTION_PROFILES['720p'];
           const scaleFilter = buildSoftwareScaleFilter(profile);
 
           const args = [
@@ -1489,7 +1558,7 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
 
           args.push(
             '-c:a', 'aac',
-            '-b:a', profile.height <= 480 ? '96k' : '128k',
+            '-b:a', profile.audioBitrate,
             '-ac', '2',
             '-y', outputPath
           );
@@ -1500,7 +1569,7 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
         // --- TIER 3: UNIVERSAL CPU SOFTWARE FALLBACK ENGINE (libx264) ---
         // Jaring pengaman mutlak jika GPU NVENC mengalami kendala driver/session limit
         const buildCPUFallbackArgs = (inputPath: string, outputPath: string, targetResName: string) => {
-          const profile = RESOLUTION_PROFILES[targetResName] || RESOLUTION_PROFILES['720p'];
+          const profile = RESOLUTION_PROFILES[targetResName as ResolutionKey] || RESOLUTION_PROFILES['720p'];
           const scaleFilter = buildSoftwareScaleFilter(profile);
 
           return [
@@ -1516,7 +1585,7 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
             '-preset', 'veryfast',
             '-crf', '23',
             '-c:a', 'aac',
-            '-b:a', profile.height <= 480 ? '96k' : '128k',
+            '-b:a', profile.audioBitrate,
             '-ac', '2',
             '-y', outputPath
           ];
@@ -1528,6 +1597,10 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
             const ffmpegProc = spawn('ffmpeg', args);
 
             if (uploadIdStr) activeFFmpegProcesses.set(uploadIdStr, ffmpegProc);
+            const activeJob = activeTranscodingJobs.get(videoId);
+            if (activeJob) {
+              activeJob.ffmpegCommand = ffmpegProc;
+            }
 
             let fileTotalDuration = detectedVideoDuration || 0;
             let lastProgressEmit = 0;
@@ -1553,6 +1626,12 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
 
                     if (uploadIdStr) {
                       encodingProgressMap.set(uploadIdStr, totalProgress);
+                    }
+                    encodingProgressMap.set(String(videoId), totalProgress);
+                    const currentJob = activeTranscodingJobs.get(videoId);
+                    if (currentJob) {
+                      currentJob.lastProgressAt = Date.now();
+                      currentJob.progress = totalProgress;
                     }
 
                     const now = Date.now();
@@ -1623,8 +1702,10 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
             try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (e) { /* ignore */ }
           };
 
-          // 1. Coba Tier 1: Pure CUDA VRAM Transcoding jika input kompatibel dengan hardware decoding NVDEC
-          if (!isSourceHardwareDecodeIncompatible) {
+          const forceCpuOnly = encodingSettings.engine === 'cpu';
+
+          // 1. Coba Tier 1: Pure CUDA VRAM Transcoding jika input kompatibel & engine bukan CPU-only
+          if (!forceCpuOnly && !isSourceHardwareDecodeIncompatible) {
             try {
               console.log(`[PURE GPU VRAM 54.4] Memulai 100% Pure CUDA VRAM Transcoding untuk ID: ${uploadIdStr} (Res: ${targetResName})...`);
               const tier1Args = buildPureGPUVRAMArgs(inputPath, outputPath, targetResName);
@@ -1642,16 +1723,18 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
 
           // 2. Coba Tier 2: Robust NVENC GPU Pipeline (Software Decode + GPU NVENC Encoding)
           // 100% kompatibel dengan Zoom recordings, WebRTC, High 4:4:4, odd resolutions, dll.
-          try {
-            console.log(`[ROBUST GPU NVENC] Memulai Transcoding Robust NVENC untuk ID: ${uploadIdStr} (Res: ${targetResName})...`);
-            const tier2Args = buildRobustNVENCArgs(inputPath, outputPath, targetResName);
-            await runFFmpegCommand('Robust NVENC GPU', tier2Args, uploadIdStr);
-            console.log(`[ROBUST GPU NVENC] Sub-pass resolution ${targetResName} completed for ID: ${uploadIdStr}`);
-            return;
-          } catch (tier2Err: any) {
-            if (tier2Err.wasKilled) throw tier2Err;
-            console.warn(`[ROBUST GPU NVENC WARNING] Robust NVENC gagal untuk ${targetResName} (Exit Code: ${tier2Err.code}). Beralih ke Universal CPU Fallback...`);
-            cleanOutput();
+          if (!forceCpuOnly) {
+            try {
+              console.log(`[ROBUST GPU NVENC] Memulai Transcoding Robust NVENC untuk ID: ${uploadIdStr} (Res: ${targetResName})...`);
+              const tier2Args = buildRobustNVENCArgs(inputPath, outputPath, targetResName);
+              await runFFmpegCommand('Robust NVENC GPU', tier2Args, uploadIdStr);
+              console.log(`[ROBUST GPU NVENC] Sub-pass resolution ${targetResName} completed for ID: ${uploadIdStr}`);
+              return;
+            } catch (tier2Err: any) {
+              if (tier2Err.wasKilled) throw tier2Err;
+              console.warn(`[ROBUST GPU NVENC WARNING] Robust NVENC gagal untuk ${targetResName} (Exit Code: ${tier2Err.code}). Beralih ke Universal CPU Fallback...`);
+              cleanOutput();
+            }
           }
 
           // 3. Coba Tier 3: Universal Software Fallback (CPU libx264)
@@ -1708,6 +1791,14 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
             highestResUrl = publicUrl;
           }
         }
+
+        // Hasilkan master HLS playlist (#EXT-X-STREAM-INF) lengkap dengan metadata resolusi & bandwidth (144p s.d. 2K)
+        try {
+          const masterPlaylistContent = buildMasterHlsPlaylist(activeResolutions, videoId, isVertical);
+          fs.writeFileSync(path.join(PROCESSED_DIR, `processed-${videoId}-master.m3u8`), masterPlaylistContent);
+        } catch (m3u8Err) {
+          console.warn(`[SYSTEM] Gagal menulis master.m3u8 untuk VideoID ${videoId}:`, m3u8Err);
+        }
       } catch (error: any) {
         throw new Error(`Hybrid Phase Transcoding failed: ${error.message}`);
       }
@@ -1751,6 +1842,7 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
       if (uploadId) {
         io.emit('encoding-progress-' + uploadId, { status: 'ready', progress: 100, encodingProgress: 100, url: highestResUrl });
       }
+      invalidateStorageCache();
 
       currentTranscodingVideoId = null;
 
@@ -1758,7 +1850,16 @@ function processVideo(videoId: number, inputPath: string, originalFilename: stri
       resolveQueue();
 
       // Jalankan pembuatan laporan Gemini AI secara asinkron di background (NON-BLOCKING)
-      if (aiVideoCandidatePath) {
+      // KECUALI untuk video berjenis 'presentasi' (0 token, lewati Gemini sepenuhnya)
+      const [vRows]: any = await db.query('SELECT class_type FROM Videos WHERE id = ?', [videoId]).catch(() => [[]]);
+      const isPresentasi = vRows && vRows.length > 0 && (vRows[0].class_type || '').toLowerCase() === 'presentasi';
+
+      if (isPresentasi) {
+        console.log(`[SYSTEM] VideoID ${videoId} adalah sesi PRESENTASI. Melewati pembuatan laporan AI Gemini (0 Token).`);
+        if (isAiVideoTemp && aiVideoCandidatePath && fs.existsSync(aiVideoCandidatePath)) {
+          try { fs.unlinkSync(aiVideoCandidatePath); } catch (e) { /* ignore */ }
+        }
+      } else if (aiVideoCandidatePath) {
         generateGeminiAutoReportAsync(videoId, aiVideoCandidatePath, isAiVideoTemp).catch((err) => {
           console.error(`[GEMINI ASYNC ERROR] untuk VideoID ${videoId}:`, err);
         });
@@ -2189,7 +2290,27 @@ const queuedOrActiveVideos = new Set<number>();
 app.post('/api/videos/draft', authenticate, async (req: any, res) => {
   console.log('[API CALL] ' + req.originalUrl);
   try {
-    const { title, description, allowDownload, student_name, program_id, meeting_number, session_date, teacher_note, teacherNote } = req.body;
+    const {
+      title,
+      description,
+      allowDownload,
+      student_name,
+      program_id,
+      meeting_number,
+      session_date,
+      teacher_note,
+      teacherNote,
+      class_type,
+      classType,
+      student_age,
+      studentAge,
+      material,
+      materi,
+      lesson_material,
+      session_number,
+      sessionNumber,
+      sesi
+    } = req.body;
 
     // Helper sanitasi integer aman dari string 'undefined' / 'null' / NaN
     const parseSafeInt = (val: any): number | null => {
@@ -2199,7 +2320,13 @@ app.post('/api/videos/draft', authenticate, async (req: any, res) => {
     };
 
     let safeProgramId = parseSafeInt(program_id);
-    const safeMeetingNumber = parseSafeInt(meeting_number);
+    const rawClassType = (class_type || classType || 'normal').toLowerCase();
+    const safeClassType = ['trial', 'presentasi'].includes(rawClassType) ? rawClassType : 'normal';
+    // Untuk trial dan presentasi, nomor pertemuan tidak diwajibkan (null)
+    const safeMeetingNumber = (safeClassType === 'trial' || safeClassType === 'presentasi') ? null : parseSafeInt(meeting_number);
+    const safeStudentAge = (student_age || studentAge || '').toString().trim() || null;
+    const safeMaterial = (material || materi || lesson_material || '').trim() || null;
+    const safeSessionNumber = (session_number || sessionNumber || sesi || '').trim() || null;
     const safeSessionDate = (session_date && session_date !== 'undefined' && session_date !== 'null') ? session_date : null;
     const safeTeacherNote = (teacher_note || teacherNote || '').trim() || null;
 
@@ -2211,26 +2338,106 @@ app.post('/api/videos/draft', authenticate, async (req: any, res) => {
       }
     }
 
-    // Layer 3: Database Insertion Idempotency
-    const [existing]: any = await db.query(
-      `SELECT id FROM Videos WHERE user_id = ? AND title = ? AND created_at >= NOW() - INTERVAL 1 MINUTE LIMIT 1`,
-      [req.user.id, title || 'Untitled']
-    );
-
-    if (existing && existing.length > 0) {
-      if (safeTeacherNote) {
-        await db.execute('UPDATE Videos SET teacher_note = ? WHERE id = ?', [safeTeacherNote, existing[0].id]).catch(() => { });
+    const INDO_MONTHS_BACKEND = [
+      'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+      'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+    ];
+    const formatIndonesianDateBackend = (dateVal: any): string => {
+      if (!dateVal) return '';
+      const cleanDate = String(dateVal).split('T')[0];
+      const parts = cleanDate.split('-');
+      if (parts.length === 3) {
+        const y = parseInt(parts[0], 10);
+        const m = parseInt(parts[1], 10) - 1;
+        const d = parseInt(parts[2], 10);
+        if (m >= 0 && m < 12 && !isNaN(d) && !isNaN(y)) {
+          return `${d} ${INDO_MONTHS_BACKEND[m]} ${y}`;
+        }
       }
-      return res.json({ id: existing[0].id, uploadId: Date.now().toString() });
+      return '';
+    };
+
+    const formatSessionBackend = (sVal: any): string => {
+      if (!sVal) return '';
+      const s = String(sVal).trim();
+      if (!s) return '';
+      if (/^\d+$/.test(s)) return `Sesi ${s}`;
+      const numMatch = s.match(/^(\d+)\s*sesi$/i);
+      if (numMatch) return `Sesi ${numMatch[1]}`;
+      if (/^sesi\s+/i.test(s)) return s.replace(/^sesi\s+/i, 'Sesi ');
+      return s;
+    };
+
+    let safeTitle = (title || '').trim();
+    // Jika judul tidak diisi atau default 'Untitled', otomatis gunakan format sesuai jenis kelas
+    if (!safeTitle || safeTitle.toLowerCase() === 'untitled') {
+      const sName = (student_name || '').trim();
+      const sDate = formatIndonesianDateBackend(safeSessionDate || new Date().toISOString().split('T')[0]);
+      const sSesi = formatSessionBackend(safeSessionNumber);
+      if (safeClassType === 'presentasi') {
+        if (sName && sDate) {
+          safeTitle = `Presentasi ${sName} ${sDate}`;
+        } else if (sName) {
+          safeTitle = `Presentasi ${sName}`;
+        } else if (sDate) {
+          safeTitle = `Presentasi ${sDate}`;
+        } else {
+          safeTitle = 'Presentasi Siswa';
+        }
+      } else {
+        if (sName && sSesi && sDate) {
+          safeTitle = `${sName} ${sSesi} ${sDate}`;
+        } else if (sName && sDate) {
+          safeTitle = `${sName} ${sDate}`;
+        } else if (sName && sSesi) {
+          safeTitle = `${sName} ${sSesi}`;
+        } else if (sName) {
+          safeTitle = sName;
+        } else if (sDate) {
+          safeTitle = sDate;
+        } else {
+          safeTitle = 'Laporan Pembelajaran';
+        }
+      }
     }
 
-    const uploadId = req.body.uploadId || Date.now().toString();
+    // Default template deskripsi untuk presentasi jika deskripsi masih kosong
+    let safeDescription = (description || '').trim();
+    if (!safeDescription && safeClassType === 'presentasi') {
+      const sName = (student_name || '').trim() || '{Nama}';
+      let pName = '{Program}';
+      if (safeProgramId !== null) {
+        const [progRows]: any = await db.query('SELECT program_name FROM Programs WHERE id = ?', [safeProgramId]);
+        if (progRows && progRows.length > 0) pName = progRows[0].program_name;
+      }
+      const sDate = formatIndonesianDateBackend(safeSessionDate || new Date().toISOString().split('T')[0]);
+      safeDescription = `*PRESENTASI PROJECT*\nTanggal: ${sDate}\nNama: ${sName}\nProgram: ${pName}\n\nVideo dokumentasi presentasi hasil karya dan project siswa di Koding Akademi.`;
+    }
+
+    // Layer 3: Database Insertion Idempotency (Berdasarkan upload_id unik per tugas unggahan, bukan berdasarkan judul)
+    const clientUploadId = (req.body.uploadId || '').toString().trim();
+    if (clientUploadId) {
+      const [existing]: any = await db.query(
+        `SELECT id FROM Videos WHERE user_id = ? AND upload_id = ? LIMIT 1`,
+        [req.user.id, clientUploadId]
+      );
+
+      if (existing && existing.length > 0) {
+        await db.execute(
+          'UPDATE Videos SET title = ?, description = COALESCE(NULLIF(?, ""), description), teacher_note = COALESCE(?, teacher_note), class_type = ?, student_age = ?, material = COALESCE(?, material), session_number = COALESCE(?, session_number) WHERE id = ?',
+          [safeTitle, safeDescription, safeTeacherNote, safeClassType, safeStudentAge, safeMaterial, safeSessionNumber, existing[0].id]
+        ).catch(() => { });
+        return res.json({ id: existing[0].id, uploadId: clientUploadId });
+      }
+    }
+
+    const uploadId = clientUploadId || `up_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
     const [result]: any = await db.execute(
-      'INSERT INTO Videos (user_id, title, description, status, allow_download, student_name, program_id, meeting_number, session_date, upload_id, teacher_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO Videos (user_id, title, description, status, allow_download, student_name, program_id, meeting_number, session_date, upload_id, teacher_note, class_type, student_age, material, session_number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         req.user.id,
-        title || 'Untitled',
-        description || '',
+        safeTitle,
+        safeDescription || description || '',
         'pending',
         allowDownload ? 1 : 0,
         student_name?.trim() || null,
@@ -2238,7 +2445,11 @@ app.post('/api/videos/draft', authenticate, async (req: any, res) => {
         safeMeetingNumber,
         safeSessionDate,
         uploadId,
-        safeTeacherNote
+        safeTeacherNote,
+        safeClassType,
+        safeStudentAge,
+        safeMaterial,
+        safeSessionNumber
       ]
     );
     res.json({ id: result.insertId, uploadId });
@@ -2292,7 +2503,7 @@ const avatarStorage = multer.diskStorage({
 const uploadAvatar = multer({ storage: avatarStorage });
 
 // --- PROCESS TRACKER & ABORT ENGINE (TAHAP 53) ---
-const encodingProgressMap = new Map<string, number>();
+export const encodingProgressMap = new Map<string, number>();
 const activeFFmpegProcesses = new Map<string, any>();
 
 // Endpoint Hentikan Paksa Pemrosesan (Abort API)
@@ -2392,8 +2603,8 @@ app.post('/api/upload/chunk', authenticate, upload.single('chunk'), async (req: 
     }
 
     if (allUploaded) {
-      // Layer 2: Final Chunk Handoff Mem Lock
-      const lockKey = `${req.user.id}_${fileName}_${videoId}`;
+      // Layer 2: Final Chunk Handoff Mem Lock (Unik per uploadId & videoId untuk hindari tabrakan antar berkas)
+      const lockKey = `${req.user.id}_${uploadId}_${videoId}`;
       if (activeMerges.has(lockKey)) {
         console.log(`[IDEMPOTENCY] Caught duplicate merge trigger for ${fileName}`);
         return res.json({ status: 'waiting', message: 'Duplicate prevented' });
@@ -2607,6 +2818,65 @@ app.post('/api/videos/:id/generate-report', authenticate, async (req: any, res) 
   if (isNaN(videoId)) return res.status(400).json({ error: 'ID video tidak valid' });
 
   try {
+    const {
+      class_type,
+      classType,
+      student_age,
+      studentAge,
+      material,
+      materi,
+      teacher_note,
+      teacherNote,
+      student_name,
+      studentName,
+      meeting_number,
+      meetingNumber
+    } = req.body || {};
+
+    const updates: string[] = [];
+    const values: any[] = [];
+
+    const effectiveClassType = (class_type || classType || '').toLowerCase();
+    if (effectiveClassType === 'trial' || effectiveClassType === 'normal' || effectiveClassType === 'presentasi') {
+      updates.push('class_type = ?');
+      values.push(effectiveClassType);
+    }
+
+    const effectiveAge = student_age !== undefined ? student_age : studentAge;
+    if (effectiveAge !== undefined) {
+      updates.push('student_age = ?');
+      values.push(effectiveAge ? String(effectiveAge).trim() : null);
+    }
+
+    const effectiveMaterial = material !== undefined ? material : materi;
+    if (effectiveMaterial !== undefined) {
+      updates.push('material = ?');
+      values.push(effectiveMaterial ? String(effectiveMaterial).trim() : null);
+    }
+
+    const effectiveNote = teacher_note !== undefined ? teacher_note : teacherNote;
+    if (effectiveNote !== undefined) {
+      updates.push('teacher_note = ?');
+      values.push(effectiveNote ? String(effectiveNote).trim() : null);
+    }
+
+    const effectiveName = student_name !== undefined ? student_name : studentName;
+    if (effectiveName !== undefined && String(effectiveName).trim()) {
+      updates.push('student_name = ?');
+      values.push(String(effectiveName).trim());
+    }
+
+    const effectiveMeeting = meeting_number !== undefined ? meeting_number : meetingNumber;
+    if (effectiveMeeting !== undefined && !isNaN(Number(effectiveMeeting))) {
+      updates.push('meeting_number = ?');
+      values.push(parseInt(effectiveMeeting, 10));
+    }
+
+    if (updates.length > 0) {
+      values.push(videoId);
+      await db.execute(`UPDATE Videos SET ${updates.join(', ')} WHERE id = ?`, values);
+    }
+
     const [rows]: any = await db.query('SELECT id, status FROM Videos WHERE id = ?', [videoId]);
     if (!rows || rows.length === 0) return res.status(404).json({ error: 'Video tidak ditemukan' });
 
@@ -2779,9 +3049,10 @@ app.get('/api/search/suggestions', async (req, res) => {
   try {
     // Cari judul video yang cocok, urutkan berdasarkan views/kepopuleran
     const [rows]: any = await db.query(
-      `SELECT DISTINCT title FROM Videos 
+      `SELECT title FROM Videos 
        WHERE (title LIKE ? OR description LIKE ?) AND (status = 'ready' OR status = 'live') 
-       ORDER BY (CASE WHEN status = 'live' THEN 0 ELSE 1 END), views DESC LIMIT 8`,
+       GROUP BY title 
+       ORDER BY MAX(CASE WHEN status = 'live' THEN 0 ELSE 1 END), MAX(views) DESC LIMIT 8`,
       [`%${query}%`, `%${query}%`]
     );
 
@@ -3380,6 +3651,9 @@ app.get('/api/videos/:id/resolutions', async (req, res) => {
       };
     });
 
+    // Urutkan resolusi secara konsisten dari kualitas tertinggi (mis. 1440p / 2K) ke terendah (144p)
+    resolutionDetails.sort((a: any, b: any) => parseResolutionHeight(b.res) - parseResolutionHeight(a.res));
+
     res.status(200).json(resolutionDetails);
   } catch (error) {
     console.error('Fetch resolutions error:', error);
@@ -3546,7 +3820,70 @@ app.get('/api/admin/logs', authenticate, isAdmin, async (req, res) => {
 });
 
 // --- ADMIN DASHBOARD API ENDPOINTS ---
+app.get('/api/admin/storage-health', authenticate, isAdmin, async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const health = await getStorageHealth({
+      forceRefresh,
+      storageQuotaGB: encodingSettings.storageQuotaGB ?? null,
+    });
+
+    if (!health.cached && (health.status === 'warning_low_space' || health.status === 'over_quota')) {
+      const warningPayload = {
+        status: health.status,
+        freePercent: health.freePercent,
+        effectiveFreeFormatted: formatStorageSize(health.effectiveFreeBytes),
+        appUsedFormatted: formatStorageSize(health.appUsedBytes),
+        checkedAt: health.checkedAt,
+      };
+      io.emit('storage-warning', warningPayload);
+      await systemLog(
+        'WARNING',
+        'Storage',
+        `Peringatan ruang storage (${health.status}): sisa ${health.freePercent}% (${warningPayload.effectiveFreeFormatted})`,
+        warningPayload
+      );
+    }
+
+    res.json(health);
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to inspect storage health' });
+  }
+});
+
+app.get('/api/admin/database-health', authenticate, isAdmin, async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const health = await getDatabaseHealth({ forceRefresh });
+    res.json(health);
+  } catch (error: any) {
+    res.status(200).json({
+      connected: false,
+      latencyMs: null,
+      engineVersion: null,
+      schemaName: process.env.DB_NAME || 'omnihub_reporting',
+      pool: { isReady: false, hasPool: false, connectionLimit: 50 },
+      size: { totalBytes: 0, dataBytes: 0, indexBytes: 0, tableCount: 0 },
+      topTables: [],
+      checkedAt: new Date().toISOString(),
+      cached: false,
+      cacheTtlSeconds: 45,
+      error: 'Database health check failed',
+    });
+  }
+});
+
 app.get('/api/admin/stats', authenticate, isAdmin, async (req, res) => {
+  let totalUsers = 0;
+  let totalVideos = 0;
+  let totalViews = 0;
+  let userTrend = 0;
+  let videoTrend = 0;
+  let viewsTrend = 0;
+  const viewsByDay: { date: string; count: number }[] = [];
+  let topVideos: any[] = [];
+  let databaseConnected = true;
+
   try {
     const [userCount]: any = await db.query('SELECT COUNT(*) as total FROM Users');
     const [videoCount]: any = await db.query('SELECT COUNT(*) as total FROM Videos');
@@ -3557,13 +3894,13 @@ app.get('/api/admin/stats', authenticate, isAdmin, async (req, res) => {
     const [recentVideos]: any = await db.query('SELECT COUNT(*) as total FROM Videos WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)');
     const [recentViews]: any = await db.query('SELECT COUNT(*) as total FROM Views WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)');
 
-    const totalUsers = userCount[0]?.total || 0;
-    const totalVideos = videoCount[0]?.total || 0;
-    const totalViews = Number(viewsCount[0]?.total) || 0;
+    totalUsers = userCount[0]?.total || 0;
+    totalVideos = videoCount[0]?.total || 0;
+    totalViews = Number(viewsCount[0]?.total) || 0;
 
-    const userTrend = totalUsers > 0 ? Math.round(((recentUsers[0]?.total || 0) / Math.max(1, totalUsers)) * 100) : 0;
-    const videoTrend = totalVideos > 0 ? Math.round(((recentVideos[0]?.total || 0) / Math.max(1, totalVideos)) * 100) : 0;
-    const viewsTrend = totalViews > 0 ? Math.round(((recentViews[0]?.total || 0) / Math.max(1, totalViews)) * 100) : 0;
+    userTrend = totalUsers > 0 ? Math.round(((recentUsers[0]?.total || 0) / Math.max(1, totalUsers)) * 100) : 0;
+    videoTrend = totalVideos > 0 ? Math.round(((recentVideos[0]?.total || 0) / Math.max(1, totalVideos)) * 100) : 0;
+    viewsTrend = totalViews > 0 ? Math.round(((recentViews[0]?.total || 0) / Math.max(1, totalViews)) * 100) : 0;
 
     // Daily views for the last 14 days (descending order, so frontend's .reverse() sorts past-to-present)
     const [viewsRows]: any = await db.query(`
@@ -3581,7 +3918,6 @@ app.get('/api/admin/stats', authenticate, isAdmin, async (req, res) => {
       }
     }
 
-    const viewsByDay: { date: string; count: number }[] = [];
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     for (let i = 0; i < 14; i++) {
       const d = new Date();
@@ -3602,7 +3938,7 @@ app.get('/api/admin/stats', authenticate, isAdmin, async (req, res) => {
       LIMIT 5
     `);
 
-    const topVideos = topRows.map((v: any) => {
+    topVideos = topRows.map((v: any) => {
       let size = 24.5 * 1024 * 1024;
       if (v.file_path && fs.existsSync(v.file_path)) {
         try { size = fs.statSync(v.file_path).size; } catch { }
@@ -3617,89 +3953,341 @@ app.get('/api/admin/stats', authenticate, isAdmin, async (req, res) => {
         status: v.status || 'ready'
       };
     });
-
-    res.json({
-      totalUsers: { count: totalUsers, trend: userTrend },
-      totalVideos: { count: totalVideos, trend: videoTrend },
-      totalViews: { count: totalViews, trend: viewsTrend },
-      resources: {
-        cpu: getCpuUsagePercent(),
-        memory: getMemoryUsagePercent(),
-        hasNVENC: hasNVENC
-      },
-      viewsByDay,
-      topVideos,
-      storageUsedGB: "12.4 GB",
-      systemStatus: "Healthy",
-      activeTranscodes: activeTranscodingJobs.size + transcodeQueue.length,
-      serverStartedAt: SERVER_STARTED_AT,
-      watchTimeEngine: WATCH_TIME_ENGINE
-    });
-  } catch (error) {
-    console.error('Failed to fetch admin stats:', error);
-    res.status(500).json({ error: 'Failed to fetch admin stats' });
+  } catch (dbErr: any) {
+    databaseConnected = false;
+    console.warn('[ADMIN STATS] Database query degraded, returning runtime metrics:', dbErr?.message || dbErr);
   }
+
+  let storageDisplay = '0.0 MB';
+  try {
+    const storageHealth = await getStorageHealth({
+      storageQuotaGB: encodingSettings.storageQuotaGB ?? null,
+    });
+    storageDisplay = formatStorageSize(storageHealth.appUsedBytes);
+  } catch {
+    storageDisplay = '0.0 MB';
+  }
+
+  try {
+    const dbHealth = await getDatabaseHealth();
+    if (!dbHealth.connected) {
+      databaseConnected = false;
+    }
+  } catch {
+    databaseConnected = false;
+  }
+
+  res.json({
+    totalUsers: { count: totalUsers, trend: userTrend },
+    totalVideos: { count: totalVideos, trend: videoTrend },
+    totalViews: { count: totalViews, trend: viewsTrend },
+    resources: {
+      cpu: getCpuUsagePercent(),
+      memory: getMemoryUsagePercent(),
+      hasNVENC: hasNVENC
+    },
+    viewsByDay,
+    topVideos,
+    storageUsedGB: storageDisplay,
+    systemStatus: databaseConnected ? 'Healthy' : 'Degraded (DB Offline)',
+    databaseConnected,
+    activeTranscodes: activeTranscodingJobs.size + transcodeQueue.length,
+    serverStartedAt: SERVER_STARTED_AT,
+    watchTimeEngine: WATCH_TIME_ENGINE
+  });
 });
+
+// ============================================================================
+// REKONSILIASI TASK ZOMBIE & PEMBERSIHAN ANTREAN MACET (FASE 5)
+// ============================================================================
+export async function reconcileQueueZombieRecords(): Promise<{
+  success: boolean;
+  reconciledCount: number;
+  details: string[];
+}> {
+  const details: string[] = [];
+  let reconciledCount = 0;
+
+  try {
+    const activeIds = new Set(Array.from(activeTranscodingJobs.keys()).map(Number));
+    const queuedIds = new Set(transcodeQueue.map((j: any) => Number(j.videoId)));
+
+    const [dbOrphans]: any = await db.query(
+      "SELECT id, user_id, title, url, upload_id, status, created_at, deleted_at FROM Videos WHERE status IN ('waiting', 'processing')"
+    );
+
+    const now = Date.now();
+
+    for (const v of dbOrphans) {
+      const vidId = Number(v.id);
+      // Jika task aktif atau mengantre di worker memori, jangan disentuh
+      if (activeIds.has(vidId) || queuedIds.has(vidId)) {
+        continue;
+      }
+
+      // Berikan toleransi 45 detik untuk upload chunk yang baru saja masuk
+      const createdAtMs = new Date(v.created_at).getTime();
+      if (!isNaN(createdAtMs) && (now - createdAtMs < 45_000)) {
+        continue;
+      }
+
+      // 1. Kasus Video yang sudah soft-deleted (deleted_at IS NOT NULL)
+      if (v.deleted_at) {
+        await db.query("UPDATE Videos SET status = 'failed' WHERE id = ?", [vidId]);
+        reconciledCount++;
+        details.push(`Video ID ${vidId} ("${v.title}") telah dihapus. Status diubah menjadi 'failed'.`);
+        continue;
+      }
+
+      // 2. Kasus Live Stream Siaran Langsung (URL /live/...)
+      if (v.url && v.url.startsWith('/live/')) {
+        let validRecordingFound = false;
+        try {
+          const streamKey = path.basename(path.dirname(v.url));
+          const recordingsDir = path.join(process.cwd(), 'recordings', 'live', streamKey);
+
+          if (fs.existsSync(recordingsDir)) {
+            const files = fs.readdirSync(recordingsDir);
+            for (const f of files) {
+              if (f.endsWith('.flv')) {
+                const flvPath = path.join(recordingsDir, f);
+                try {
+                  const st = fs.statSync(flvPath);
+                  // Hanya pulihkan jika rekaman baru (< 2 jam) dan ukurannya valid (> 100KB)
+                  if (st.size > 100 * 1024 && (now - st.mtimeMs < 2 * 3600 * 1000)) {
+                    validRecordingFound = true;
+                    queueTranscodeJob({
+                      videoId: vidId,
+                      userId: v.user_id || 1,
+                      inputPath: flvPath,
+                      originalFilename: `live_record_${streamKey}.flv`,
+                      isObfuscated: false
+                    });
+                    details.push(`Live Stream ID ${vidId} ("${v.title}") ditemukan file rekaman valid (${(st.size / (1024 * 1024)).toFixed(1)} MB). Dimasukkan kembali ke antrean.`);
+                    break;
+                  }
+                } catch { }
+              }
+            }
+          }
+        } catch { }
+
+        if (!validRecordingFound) {
+          await db.query("UPDATE Videos SET status = 'failed' WHERE id = ?", [vidId]);
+          reconciledCount++;
+          details.push(`Live Stream zombie ID ${vidId} ("${v.title}") tidak memiliki rekaman aktif. Status diubah menjadi 'failed'.`);
+        }
+        continue;
+      }
+
+      // 3. Kasus VOD Upload
+      const fileName = v.url ? path.basename(v.url) : `${v.upload_id}_${v.title}`;
+      const targetPath = path.join(UPLOAD_DIR, fileName);
+
+      if (fs.existsSync(targetPath)) {
+        queueTranscodeJob({
+          videoId: vidId,
+          userId: v.user_id || 1,
+          inputPath: targetPath,
+          originalFilename: v.title,
+          uploadId: v.upload_id,
+          isObfuscated: true
+        });
+        details.push(`Video ID ${vidId} ("${v.title}") berkas sumber ditemukan. Dimasukkan kembali ke antrean Fair-Share.`);
+      } else {
+        await db.query("UPDATE Videos SET status = 'failed' WHERE id = ?", [vidId]);
+        reconciledCount++;
+        details.push(`Video zombie ID ${vidId} ("${v.title}") berkas sumber tidak ditemukan di disk. Status diubah menjadi 'failed'.`);
+      }
+    }
+
+    // 4. Bersihkan status video 'live' jika streaming saat ini tidak aktif
+    if (!isStreamActive) {
+      const [liveVideos]: any = await db.query("SELECT id, title FROM Videos WHERE status = 'live'");
+      for (const lv of liveVideos) {
+        await db.query("UPDATE Videos SET status = 'failed' WHERE id = ?", [lv.id]);
+        reconciledCount++;
+        details.push(`Live video ID ${lv.id} ("${lv.title}") tersisa tanpa siaran aktif. Status diubah menjadi 'failed'.`);
+      }
+    }
+
+    if (reconciledCount > 0) {
+      console.log(`[QUEUE RECONCILE] ✅ Rekonsiliasi selesai: ${reconciledCount} task zombie dibersihkan.`);
+      io.emit('queue-reconciled', { reconciledCount, timestamp: new Date().toISOString() });
+    }
+  } catch (err: any) {
+    console.error('[QUEUE RECONCILE ERROR] Gagal melakukan rekonsiliasi queue:', err);
+    details.push(`Error rekonsiliasi: ${err.message}`);
+  }
+
+  return {
+    success: true,
+    reconciledCount,
+    details
+  };
+}
 
 app.get('/api/admin/queue', authenticate, isAdmin, async (req, res) => {
   try {
     const processing: any[] = [];
     const waiting: any[] = [];
+    const stalled: any[] = [];
 
+    // 1. Job aktif riil dari worker memori (Fase 5.2 - tidak ada progress palsu 50%)
     for (const [vidId, job] of activeTranscodingJobs.entries()) {
       const progress = encodingProgressMap.get(String(job.uploadId)) || encodingProgressMap.get(String(vidId)) || 0;
       processing.push({
         id: vidId,
         title: (job as any).title || job.originalFilename || `Video #${vidId}`,
-        progress,
-        status: 'processing'
+        progress: Math.min(Math.max(progress, 0), 99),
+        status: 'processing',
+        startedAt: job.startedAt || null,
+        lastProgressAt: job.lastProgressAt || null,
+        userId: job.userId
       });
     }
 
+    // 2. Job mengantre riil dari antrean memori
     for (const job of transcodeQueue) {
       waiting.push({
         id: job.videoId,
         title: (job as any).title || job.originalFilename || `Video #${job.videoId}`,
         progress: 0,
-        status: 'waiting'
+        status: 'waiting',
+        userId: job.userId
       });
     }
 
-    if (processing.length === 0 && waiting.length === 0) {
-      const [dbQueue]: any = await db.query(
-        "SELECT id, title, status FROM Videos WHERE status IN ('processing', 'waiting') ORDER BY created_at DESC LIMIT 20"
-      );
-      for (const v of dbQueue) {
-        if (v.status === 'processing') {
-          processing.push({ id: v.id, title: v.title, progress: 50, status: 'processing' });
-        } else {
-          waiting.push({ id: v.id, title: v.title, progress: 0, status: 'waiting' });
-        }
+    // 3. Deteksi database records yang tidak memiliki worker aktif (zombie/stalled)
+    const activeIds = new Set([
+      ...Array.from(activeTranscodingJobs.keys()).map(Number),
+      ...transcodeQueue.map((j: any) => Number(j.videoId))
+    ]);
+
+    const [dbOrphans]: any = await db.query(
+      "SELECT id, title, status, created_at, url FROM Videos WHERE status IN ('processing', 'waiting') ORDER BY created_at DESC LIMIT 20"
+    );
+
+    for (const v of dbOrphans) {
+      if (!activeIds.has(Number(v.id))) {
+        stalled.push({
+          id: v.id,
+          title: v.title || `Video #${v.id}`,
+          status: 'stalled',
+          progress: 0,
+          createdAt: v.created_at,
+          url: v.url
+        });
       }
     }
 
     res.json({
       pending: processing.length + waiting.length,
       processing,
-      waiting
+      waiting,
+      stalled,
+      totalStalled: stalled.length
     });
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch queue' });
   }
 });
 
-app.post('/api/admin/restart', authenticate, isAdmin, async (req, res) => {
+app.post('/api/admin/queue/reconcile', authenticate, isAdmin, async (req: any, res) => {
+  try {
+    const adminId = req.user?.id || 1;
+    const result = await reconcileQueueZombieRecords();
+    await systemLog('INFO', 'Admin', `Rekonsiliasi antrean encoding: ${result.reconciledCount} task zombie dibersihkan`, {
+      adminId,
+      details: result.details
+    });
+    res.json(result);
+  } catch (error: any) {
+    console.error('[QUEUE RECONCILE API ERROR]', error);
+    res.status(500).json({ error: 'Gagal melakukan rekonsiliasi queue: ' + error.message });
+  }
+});
+
+// ============================================================================
+// SYSTEM CONTROL CENTER API ENDPOINTS (FASE 2)
+// [1] Cek Sistem | [2] Bersihkan Cache/Temp | [3] Restart | [4] Shutdown
+// ============================================================================
+
+app.get('/api/admin/system-check', authenticate, isAdmin, async (req, res) => {
+  try {
+    const result = await runSystemCheck();
+    res.json(result);
+  } catch (error: any) {
+    console.error('[SYSTEM CHECK ERROR]', error);
+    res.status(500).json({ error: 'Failed to run system diagnostics', details: error.message });
+  }
+});
+
+app.post('/api/admin/system-cleanup', authenticate, isAdmin, async (req: any, res) => {
+  try {
+    const { dryRun, chunkMaxAgeMs, logMaxAgeMs } = req.body || {};
+    const result = await runSystemCleanup({
+      dryRun: Boolean(dryRun),
+      chunkMaxAgeMs: typeof chunkMaxAgeMs === 'number' ? chunkMaxAgeMs : undefined,
+      logMaxAgeMs: typeof logMaxAgeMs === 'number' ? logMaxAgeMs : undefined,
+    });
+    if (!dryRun) invalidateStorageCache();
+
+    await systemLog(
+      'INFO',
+      'Admin',
+      `Pembersihan sistem (${dryRun ? 'Simulasi/DryRun' : 'Eksekusi'}) dipicu oleh admin #${req.user?.id || 1}`,
+      {
+        dryRun: result.dryRun,
+        totalBytesFreed: result.disk.totalBytesFreed,
+        totalMegabytesFreed: result.disk.totalMegabytesFreed,
+        chunksRemoved: result.disk.chunksRemoved,
+        logFilesRemoved: result.disk.logFilesRemoved,
+        watchSessionsPruned: result.memory.watchSessionsPruned,
+        staleProgressEntriesRemoved: result.memory.staleProgressEntriesRemoved,
+      }
+    );
+
+    res.json(result);
+  } catch (error: any) {
+    console.error('[SYSTEM CLEANUP ERROR]', error);
+    res.status(500).json({ error: 'Failed to run system cleanup', details: error.message });
+  }
+});
+
+app.post('/api/admin/restart', authenticate, isAdmin, async (req: any, res) => {
   res.json({ success: true, message: 'Server is restarting...' });
+  const adminId = req.user?.id || 'admin';
   setTimeout(() => {
-    process.exit(42);
-  }, 500);
+    performGracefulShutdown({
+      mode: 'restart',
+      reason: `Restart requested via API by admin #${adminId}`,
+    }).catch(() => {
+      process.exit(42);
+    });
+  }, 100);
+});
+
+app.post('/api/admin/shutdown', authenticate, isAdmin, async (req: any, res) => {
+  res.json({ success: true, message: 'Server shutdown initiated' });
+  const adminId = req.user?.id || 'admin';
+  setTimeout(() => {
+    performGracefulShutdown({
+      mode: 'shutdown',
+      reason: `Shutdown requested via API by admin #${adminId}`,
+    }).catch(() => {
+      process.exit(0);
+    });
+  }, 100);
 });
 
 app.get('/api/admin/settings', authenticate, isAdmin, async (req, res) => {
   try {
     const settingsList = [
       { setting_key: 'max_upload_size_mb', setting_value: String((encodingSettings.maxUploadSizeGB || 5) * 1024) },
-      { setting_key: 'encoding_engine', setting_value: encodingSettings.engine || (hasNVENC ? 'gpu' : 'cpu') }
+      { setting_key: 'encoding_engine', setting_value: encodingSettings.engine || (hasNVENC ? 'gpu' : 'cpu') },
+      { setting_key: 'encoding_resolutions', setting_value: JSON.stringify(getActiveResolutionsMap(encodingSettings)) },
+      { setting_key: 'storage_quota_gb', setting_value: encodingSettings.storageQuotaGB != null ? String(encodingSettings.storageQuotaGB) : '' }
     ];
     res.json(settingsList);
   } catch (error) {
@@ -3707,9 +4295,34 @@ app.get('/api/admin/settings', authenticate, isAdmin, async (req, res) => {
   }
 });
 
+const parseStorageQuotaInput = (raw: any): { ok: boolean; value?: number | null; error?: string } => {
+  if (raw === null || raw === undefined || raw === '' || String(raw).trim().toLowerCase() === 'unlimited') {
+    return { ok: true, value: null };
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    return { ok: false, error: 'Batas kuota storage (GB) harus berupa angka lebih besar dari 0 atau kosong (Unlimited).' };
+  }
+  return { ok: true, value: Number(num.toFixed(2)) };
+};
+
 const saveSettingsHandler = async (req: any, res: any) => {
   try {
-    const { settings } = req.body;
+    const { settings, resolutions: directResolutions, storageQuotaGB: directQuota } = req.body || {};
+
+    if (directResolutions !== undefined) {
+      const check = validateResolutionsInput(directResolutions);
+      if (!check.valid) return res.status(400).json({ error: check.error });
+      const applied = applyResolutionsUpdate(encodingSettings, check.normalized);
+      if (!applied.ok) return res.status(400).json({ error: applied.error });
+    }
+
+    if (directQuota !== undefined) {
+      const qCheck = parseStorageQuotaInput(directQuota);
+      if (!qCheck.ok) return res.status(400).json({ error: qCheck.error });
+      encodingSettings.storageQuotaGB = qCheck.value ?? null;
+    }
+
     if (Array.isArray(settings)) {
       for (const s of settings) {
         const key = s.key || s.setting_key;
@@ -3721,12 +4334,39 @@ const saveSettingsHandler = async (req: any, res: any) => {
           }
         }
         if (key === 'encoding_engine') {
-          encodingSettings.engine = val;
+          encodingSettings.engine = val === 'cpu' ? 'cpu' : 'gpu';
+        }
+        if (key === 'encoding_resolutions') {
+          let parsedRes = val;
+          if (typeof val === 'string') {
+            try {
+              parsedRes = JSON.parse(val);
+            } catch {
+              return res.status(400).json({ error: 'Format JSON encoding_resolutions tidak valid.' });
+            }
+          }
+          const check = validateResolutionsInput(parsedRes);
+          if (!check.valid) return res.status(400).json({ error: check.error });
+          const applied = applyResolutionsUpdate(encodingSettings, check.normalized);
+          if (!applied.ok) return res.status(400).json({ error: applied.error });
+        }
+        if (key === 'storage_quota_gb') {
+          const qCheck = parseStorageQuotaInput(val);
+          if (!qCheck.ok) return res.status(400).json({ error: qCheck.error });
+          encodingSettings.storageQuotaGB = qCheck.value ?? null;
         }
       }
-      fs.writeFileSync(ENCODING_SETTINGS_FILE, JSON.stringify(encodingSettings, null, 2));
     }
-    res.json({ success: true, settings: encodingSettings });
+
+    invalidateStorageCache();
+    syncEncodingAndConfigFiles(encodingSettings, ENCODING_SETTINGS_FILE, CONFIG_PATH);
+    await systemLog('INFO', 'Admin', `Admin settings updated by user ${req.user?.id}`, {
+      resolutions: getActiveResolutionsMap(encodingSettings),
+      engine: encodingSettings.engine || (hasNVENC ? 'gpu' : 'cpu'),
+      maxUploadSizeGB: encodingSettings.maxUploadSizeGB,
+      storageQuotaGB: encodingSettings.storageQuotaGB ?? null
+    });
+    res.json({ success: true, settings: encodingSettings, resolutions: getActiveResolutionsMap(encodingSettings) });
   } catch (error) {
     res.status(500).json({ error: 'Failed to save settings' });
   }
@@ -3734,6 +4374,36 @@ const saveSettingsHandler = async (req: any, res: any) => {
 
 app.post('/api/admin/settings', authenticate, isAdmin, saveSettingsHandler);
 app.put('/api/admin/settings', authenticate, isAdmin, saveSettingsHandler);
+
+// Endpoint GET & POST konfigurasi resolusi admin (terproteksi & tersinkronisasi dengan encodingSettings)
+app.get('/api/admin/config', authenticate, isAdmin, (req, res) => {
+  try {
+    res.json({ resolutions: getActiveResolutionsMap(encodingSettings) });
+  } catch (error) {
+    res.status(500).json({ error: true, message: 'Gagal membaca konfigurasi' });
+  }
+});
+
+app.post('/api/admin/config', authenticate, isAdmin, async (req: any, res) => {
+  try {
+    const { resolutions } = req.body || {};
+    const check = validateResolutionsInput(resolutions);
+    if (!check.valid) {
+      return res.status(400).json({ error: check.error });
+    }
+    const applied = applyResolutionsUpdate(encodingSettings, check.normalized);
+    if (!applied.ok) {
+      return res.status(400).json({ error: applied.error });
+    }
+    syncEncodingAndConfigFiles(encodingSettings, ENCODING_SETTINGS_FILE, CONFIG_PATH);
+    await systemLog('INFO', 'Admin', `Resolution config updated by user ${req.user?.id}`, {
+      resolutions: getActiveResolutionsMap(encodingSettings)
+    });
+    res.json({ success: true, message: 'Konfigurasi resolusi diperbarui', resolutions: getActiveResolutionsMap(encodingSettings) });
+  } catch (error) {
+    res.status(500).json({ error: true, message: 'Gagal menyimpan konfigurasi' });
+  }
+});
 
 app.get('/api/admin/comments', authenticate, isAdmin, async (req, res) => {
   try {
@@ -4244,18 +4914,34 @@ app.get('/api/admin/reports', authenticate, isAdmin, async (req: any, res) => {
 app.put('/api/admin/encoding-settings', authenticate, isAdmin, async (req: any, res) => {
   console.log('[API CALL] ' + req.originalUrl);
   try {
-    const newSettings = req.body;
+    const newSettings = req.body || {};
+    const resolutionUpdates: Partial<Record<ResolutionKey, boolean>> = {};
+
+    for (const key of Object.keys(newSettings)) {
+      if (key === 'maxUploadSizeGB' || key === 'engine') continue;
+      if (!isValidResolutionKey(key)) {
+        return res.status(400).json({ error: `Resolusi tidak valid: "${key}"` });
+      }
+      if (newSettings[key] && typeof newSettings[key].active === 'boolean') {
+        resolutionUpdates[key] = newSettings[key].active;
+      }
+    }
+
+    if (Object.keys(resolutionUpdates).length > 0) {
+      const applied = applyResolutionsUpdate(encodingSettings, resolutionUpdates);
+      if (!applied.ok) return res.status(400).json({ error: applied.error });
+    }
+
     if (newSettings.maxUploadSizeGB !== undefined) {
       encodingSettings.maxUploadSizeGB = newSettings.maxUploadSizeGB;
     }
-    for (const key of Object.keys(encodingSettings)) {
-      if (newSettings[key] && typeof newSettings[key].active === 'boolean') {
-        encodingSettings[key].active = newSettings[key].active;
+    for (const key of ALLOWED_RESOLUTION_KEYS) {
+      if (newSettings[key] && typeof newSettings[key] === 'object') {
         if (newSettings[key].videoBitrate) encodingSettings[key].videoBitrate = newSettings[key].videoBitrate;
         if (newSettings[key].audioBitrate) encodingSettings[key].audioBitrate = newSettings[key].audioBitrate;
       }
     }
-    fs.writeFileSync(ENCODING_SETTINGS_FILE, JSON.stringify(encodingSettings, null, 2));
+    syncEncodingAndConfigFiles(encodingSettings, ENCODING_SETTINGS_FILE, CONFIG_PATH);
     await systemLog('INFO', 'Admin', `Encoding settings updated by user ${req.user.id}`);
     res.json({ success: true, settings: encodingSettings });
   } catch (error) {
@@ -4355,28 +5041,33 @@ app.get('/api/videos/download/:id/:res', authenticateDownload, async (req: any, 
 // DYNAMIC PORT DETECTOR & CONFLICT RESOLVER
 // ============================================================================
 function isPortAvailable(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const tester = net.createServer();
-    tester.once('error', () => {
-      resolve(false);
-    });
-    tester.once('listening', () => {
-      tester.once('close', () => {
-        // Double-check interface 127.0.0.1 untuk memastikan tidak ada process stealth pada Windows
-        const testerLoopback = net.createServer();
-        testerLoopback.once('error', () => {
+  const testHost = (host: string): Promise<boolean> => {
+    return new Promise((resolve) => {
+      const tester = net.createServer();
+      tester.once('error', (err: any) => {
+        if (err.code === 'EADDRINUSE') {
           resolve(false);
-        });
-        testerLoopback.once('listening', () => {
-          testerLoopback.once('close', () => {
-            resolve(true);
-          }).close();
-        });
-        testerLoopback.listen(port, '127.0.0.1');
-      }).close();
+        } else {
+          // Jika interface host tidak didukung (mis. IPv6 tidak aktif di OS), anggap host ini tidak bentrok
+          resolve(true);
+        }
+      });
+      tester.once('listening', () => {
+        tester.close(() => resolve(true));
+      });
+      try {
+        tester.listen(port, host);
+      } catch {
+        resolve(true);
+      }
     });
-    tester.listen(port, '0.0.0.0');
-  });
+  };
+
+  return Promise.all([
+    testHost('0.0.0.0'),
+    testHost('127.0.0.1'),
+    testHost('::')
+  ]).then((results) => results.every(Boolean));
 }
 
 async function findAvailablePort(startPort: number, label: string, maxTries = 50): Promise<number> {
@@ -4594,6 +5285,10 @@ async function startServer() {
     try { await db.query("ALTER TABLE Videos ADD COLUMN meeting_number INT"); } catch (e: any) { }
     try { await db.query("ALTER TABLE Videos ADD COLUMN session_date DATE"); } catch (e: any) { }
     try { await db.query("ALTER TABLE Videos ADD COLUMN upload_id VARCHAR(255)"); } catch (e: any) { }
+    try { await db.query("ALTER TABLE Videos ADD COLUMN class_type VARCHAR(50) DEFAULT 'normal'"); } catch (e: any) { }
+    try { await db.query("ALTER TABLE Videos ADD COLUMN student_age VARCHAR(50) NULL"); } catch (e: any) { }
+    try { await db.query("ALTER TABLE Videos ADD COLUMN material VARCHAR(255) NULL"); } catch (e: any) { }
+    try { await db.query("ALTER TABLE Videos ADD COLUMN session_number VARCHAR(50) NULL"); } catch (e: any) { }
     try {
       await db.query(`
         CREATE TABLE IF NOT EXISTS video_stats (
@@ -4906,8 +5601,9 @@ async function startServer() {
   }));
 
   if (process.env.NODE_ENV !== 'production') {
+    app.set('trust proxy', 1);
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: { server }, allowedHosts: ['ommnihub.my.id'] },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -5043,6 +5739,21 @@ async function startServer() {
       (global as any).isStreamActive = false;
       io.emit('live-status', { isLive: false });
 
+      // Guard (Fase 5.4): Jika dalam 15 detik doneRecord tidak mengonversi currentLiveVideoId, periksa apakah video masih berstatus 'live'
+      const activeLiveId = currentLiveVideoId;
+      setTimeout(async () => {
+        if (activeLiveId && activeLiveId === currentLiveVideoId) {
+          try {
+            const [rows]: any = await db.query("SELECT id, status FROM Videos WHERE id = ?", [activeLiveId]);
+            if (rows.length > 0 && rows[0].status === 'live') {
+              console.log(`[LIVE SYSTEM] Live video #${activeLiveId} tidak memiliki rekaman aktif. Menandai status sebagai 'failed'.`);
+              await db.query("UPDATE Videos SET status = 'failed' WHERE id = ?", [activeLiveId]);
+              if (currentLiveVideoId === activeLiveId) currentLiveVideoId = null;
+            }
+          } catch { }
+        }
+      }, 15000);
+
       if (typeof (global as any).renderDashboard === 'function') (global as any).renderDashboard();
       else if (typeof (global as any).drawInterface === 'function') (global as any).drawInterface();
     } catch (err) {
@@ -5061,7 +5772,7 @@ async function startServer() {
       if (!recordedFilePath || !fs.existsSync(recordedFilePath) || fs.statSync(recordedFilePath).size < 100 * 1024) {
         console.log(`[LIVE AUTO-ARCHIVE] File rekaman kosong atau terlalu singkat (< 100 KB). Mengabaikan encoding VOD.`);
         if (currentLiveVideoId) {
-          await db.query("DELETE FROM Videos WHERE id = ? AND status = 'live'", [currentLiveVideoId]).catch(() => { });
+          await db.query("UPDATE Videos SET status = 'failed' WHERE id = ? AND status = 'live'", [currentLiveVideoId]).catch(() => { });
           currentLiveVideoId = null;
         }
         if (recordedFilePath && fs.existsSync(recordedFilePath)) {
@@ -5093,34 +5804,23 @@ async function startServer() {
       });
     } catch (err) {
       console.error('[LIVE AUTO-ARCHIVE ERROR] Gagal memproses rekaman siaran langsung:', err);
+      if (currentLiveVideoId) {
+        await db.query("UPDATE Videos SET status = 'failed' WHERE id = ?", [currentLiveVideoId]).catch(() => { });
+        currentLiveVideoId = null;
+      }
     }
   });
 
   // Jalankan Media Server di background
   nms.run();
 
-  // --- PERSISTENT QUEUE RECOVERY ON BOOT (STAGE 1.7) ---
+  // --- PERSISTENT QUEUE RECOVERY ON BOOT (STAGE 1.7 & FASE 5.1) ---
   const recoverUnfinishedQueue = async () => {
     try {
-      const [pendingVideos]: any = await db.query(
-        "SELECT id, user_id, url, title, upload_id FROM Videos WHERE status IN ('waiting', 'processing')"
-      );
-      if (pendingVideos && pendingVideos.length > 0) {
-        console.log(`[RECOVERY] Menemukan ${pendingVideos.length} video belum selesai. Memasukkan kembali ke antrean Fair-Share...`);
-        for (const vid of pendingVideos) {
-          const fileName = vid.url ? path.basename(vid.url) : `${vid.upload_id}_${vid.title}`;
-          const targetPath = path.join(UPLOAD_DIR, fileName);
-          if (fs.existsSync(targetPath)) {
-            queueTranscodeJob({
-              videoId: vid.id,
-              userId: vid.user_id || 1,
-              inputPath: targetPath,
-              originalFilename: vid.title,
-              uploadId: vid.upload_id,
-              isObfuscated: true
-            });
-          }
-        }
+      console.log('[RECOVERY] Memulai rekonsiliasi dan pemulihan antrean video...');
+      const result = await reconcileQueueZombieRecords();
+      if (result.reconciledCount > 0) {
+        console.log(`[RECOVERY] Selesai: ${result.reconciledCount} task zombie dibersihkan saat boot.`);
       }
     } catch (err) {
       console.error('[RECOVERY ERROR] Gagal memulihkan antrean video dari database:', err);
@@ -5132,6 +5832,27 @@ async function startServer() {
   currentAppPort = await findAvailablePort(desiredAppPort, 'OmniHub HTTP & Socket.IO');
 
   server.listen(currentAppPort, '0.0.0.0', async () => {
+    // Daftarkan konteks ke System Control Center
+    registerSystemControlContext({
+      server,
+      io,
+      nms,
+      activeTranscodingJobs,
+      transcodeQueue,
+      encodingProgressMap,
+      getAppPort: () => currentAppPort,
+      getRtmpPort: () => currentRtmpPort,
+      getNmsHttpPort: () => currentNmsHttpPort,
+      getServerStartedAt: () => SERVER_STARTED_AT,
+      getGpuProfile: () => gpuProfile,
+      getHasNVENC: () => hasNVENC,
+      getLiveState: () => ({ isStreamActive, currentStreamKey, currentLiveVideoId }),
+      runArchiveCleanup,
+      reconcileQueueZombies: reconcileQueueZombieRecords,
+      rootDir: __dirname,
+      activeTimers: activeServerTimers,
+    });
+
     // Mulai render UI Terminal
     initDashboard();
     console.log(`[SYSTEM] 🚀 Server OmniHub berhasil aktif di port: ${currentAppPort}`);
@@ -5170,10 +5891,9 @@ async function runArchiveCleanup() {
   }
 }
 
-// Jalankan pembersihan saat server menyala pertama kali
-setTimeout(runArchiveCleanup, 5000); // Tunggu 5 detik setelah boot
-// Jadwalkan pembersihan setiap 12 Jam (12 * 60 * 60 * 1000 ms)
-setInterval(runArchiveCleanup, 43200000);
-// ----------------------------------------------------------
-
-startServer();
+// Jalankan pembersihan dan start server jika bukan dalam environment test
+if (process.env.NODE_ENV !== 'test' && !process.argv.some(a => a.includes('test'))) {
+  setTimeout(runArchiveCleanup, 5000); // Tunggu 5 detik setelah boot
+  setInterval(runArchiveCleanup, 43200000);
+  startServer();
+}

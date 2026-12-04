@@ -274,8 +274,8 @@ export default function StudioPage() {
         const syncedTasks = currentTasks.map((t: any) => {
           if (!t) return null;
           const match = fetchedVideos.find((v: any) => 
-            (v.title && t.title && v.title.trim() === t.title.trim()) || 
-            (v.upload_id && v.upload_id === t.id)
+            (v.upload_id && v.upload_id === t.id) || 
+            (t.videoId && v.id === t.videoId)
           );
           if (match && match.status === 'ready' && t.status !== 'ready') {
             taskSyncNeeded = true;
@@ -859,6 +859,15 @@ export default function StudioPage() {
                   </div>
 
                   <div className="absolute top-4 right-4 flex gap-2">
+                    {video?.class_type === 'presentasi' ? (
+                      <span className="px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-widest backdrop-blur-md border border-purple-500/30 bg-purple-600/90 text-white shadow-lg shadow-purple-500/20">
+                        Presentasi
+                      </span>
+                    ) : video?.class_type === 'trial' ? (
+                      <span className="px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-widest backdrop-blur-md border border-amber-500/30 bg-amber-600/90 text-white shadow-lg shadow-amber-500/20">
+                        Trial
+                      </span>
+                    ) : null}
                     <span className={cn(
                       "px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-widest backdrop-blur-md border border-white/10",
                       (video?.status === 'ready' || video?.status === 'completed') ? "bg-green-500/80 text-white" : 
